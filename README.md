@@ -9,6 +9,11 @@ python3 server.py --port 8000 --db museum.db   # 启动后端
 python3 demo.py                                # 灯控完整示例（自检 60 项）
 python3 demo_booking.py                        # 停演改签完整示例（自检 113 项，含重启持久化）
 python3 demo_prepay.py                         # 预付款结算完整示例（自检 106 项，含部分退汇/并发/重启）
+# 研学器材借还（独立子系统，各自独立进程/数据库）：
+python3 center.py --port 8100 --db center.db   # 中心
+python3 counter.py --port 8201 --db counter_a.db --counter A --center http://127.0.0.1:8100
+python3 demo_lending.py                        # 借还完整示例（自检 93 项，含断网/重启/乱序回传）
+bash run_example.sh                            # 三进程端到端可复跑例子
 ```
 
 ## 模型与需求对应
@@ -223,4 +228,116 @@ curl -s localhost:8000/prepay-accounts/1/refunds \
 curl -s localhost:8000/prepay-accounts/1/refunds \
   -d '{"flow_no":"RF-1","ref_flow_no":"IN-1","amount_cents":60}'
 curl -s localhost:8000/prepay-accounts/1/detail
+```
+
+---
+
+# 研学器材借还（中心 / 独立模拟柜台 / 断网借还 / 乱序回传核对）
+
+器材常在一处借出、另一处归还。地下展区柜台断网时也要能收回器材、验收完好后当场借给下一团。本子系统与上面的团单/票/付款账**完全独立**，只引用既有签到回执编号（`/orders/{id}/checkin` 返回的 `receipt_no` 可直接用作 `checkin_receipt_no`），不修改任何原有表。纯数据模拟，不连接设备。
+
+## 文件与进程
+
+| 文件 | 角色 |
+|---|---|
+| `center.py` | 中心服务：登记、初配、凭据分配、分批回传核对、缺口/冲突留痕、重启续核 |
+| `counter.py` | 模拟柜台：每台一个独立进程、独立 SQLite，预置资料后可完全断网运行 |
+| `lending_common.py` | 共用工具：规范化 JSON、SHA-256 哈希链、HMAC-SHA256 签名、HTTP/SQLite 辅助 |
+| `demo_lending.py` | 可复跑自检示例（93 项检查，含断网、重启、乱序回传、冲突） |
+| `run_example.sh` | 真实独立进程的端到端复跑例子（含柜台/中心重启） |
+
+凭据设计：每条交接记录（借出/归还）的内容做 SHA-256 哈希，并以前一条哈希为 `prev_hash` 形成**按器材编号的哈希链**；记录再用办理柜台的 HMAC 密钥签名。中心注册柜台时签发密钥，预置时把**全量柜台密钥目录**下发给每台柜台——因此归还台在联系不上中心和借出台时，仅凭本地目录就能验签并识别被改动过的回执。
+
+## 运行
+
+```bash
+# 中心（默认 8100）
+python3 center.py --port 8100 --db center.db
+# 甲台、乙台：各自独立进程、独立数据库，--center 只在联网预置/回传时使用
+python3 counter.py --port 8201 --db counter_a.db --counter A --center http://127.0.0.1:8100
+python3 counter.py --port 8202 --db counter_b.db --counter B --center http://127.0.0.1:8100
+
+python3 demo_lending.py     # 93 项自检（线程内起三服务，临时库，结束即清理）
+bash run_example.sh         # 三进程端到端复跑（含乙台与中心重启）
+```
+
+## 数据模型
+
+**中心库**：`categories`（类别）、`equipment`（器材编号→类别、状态、链尖/创世哈希、持有柜台）、`demo_scenes`（场景配一种类别）、`counters`（柜台与 HMAC 密钥）、`vouchers`（签到回执领用凭据：登记/分配/核销）、`equipment_events`（已核对哈希链，只追加）、`pending_records`（已收到但缺前置）、`sync_batches`（批次幂等账）、`conflicts`（冲突留痕）。
+
+**柜台库**：`peers`（全量柜台密钥目录）、`equipment_catalog`（全量器材主数据）、`local_equipment`（本台库存 available/lent/quarantined）、`local_vouchers`（本台凭据）、`records`（本台交接记录与签名）、`lends`（借出回执台账，含归还回填）、`idempotency`（请求级幂等账）。
+
+## 关键规则与实现对应
+
+| 需求 | 实现 |
+|---|---|
+| 按编号登记器材及类别；场景配一种类别 | `POST /equipment`、`POST /scenes`（单一 `category`） |
+| 未交给柜台的器材才能初配；初配后中央永不可重新配发 | `POST /equipment/allocate`，非 central 状态 409 `equipment_not_central`（与是否回传无关） |
+| 签到回执交给指定柜台办一次领用；一只回执属一个柜台、只能领一次，归还后也不能再领 | `POST /vouchers` + `/vouchers/assign`（改派 409 `voucher_already_assigned`）；借出核销后 409 `voucher_consumed` |
+| 与团单/票/付款账独立，原签到规则不变 | 独立库独立表，只存回执编号字符串，不引用/修改 `server.py` 任何数据 |
+| 断网按编号从本台可借库存借出，记签到回执/器材/指定归还台（可指定本台），开借出回执 | `POST /lend`；校验本台持有、可借、凭据有效、**场景配套类别与器材类别一致**；回执含 HMAC 签名与 `prev_hash` |
+| 归还只能由回执指定柜台办理 | 409 `wrong_return_counter` |
+| 断网核验回执、识别改动 | 本地 `peers` 密钥目录 HMAC 验签 + 内嵌哈希自洽，失败 409 `receipt_tampered`；`POST /receipts/verify` 可只验不办 |
+| 同一笔借出的归还只记一次 | `lends` 台账回填 + 幂等账双保险，409 `already_returned` |
+| 完好立即入归还台可借库存、断网可再借；损坏隔离不能再借 | 归还同事务翻转 `local_equipment`：ok→`available`/at_counter=本台，damaged→`quarantined`；隔离后再借 409 |
+| 借出后原柜台不能再借，除非确实归还到本台且验收完好 | 借出即置 `lent`；跨台归还在归还台建档；完好归还到本台才恢复 `available` |
+| 持久化后才交付成功回执；重启后同请求重送取回原结果，不重复领用/归还/恢复权利 | 业务数据与 `idempotency` 同事务单次 commit 后才响应；重放返回 `idempotent_replay=true` 原结果 |
+| 同一请求编号更换内容拒绝 | 指纹不符 409 `request_id_reused`（同步批次按 `batch_no` 同规则，中心侧 409 `batch_no_reused`） |
+| 分批回传；按器材编号查经手顺序/当前状态/缺前置交接 | `POST /sync`（柜台）→ `POST /sync/batch`（中心）；`GET /equipment/{code}/chain` |
+| 先收到后段不得覆盖未核对前段 | `prev_hash != 链尖` 挂 `pending_records`，已核对链只追加不更新 |
+| 补齐后顺序与实际一致 | 哈希链成链校验 + `_drain_pending` 反复消化待补；每步 `prev_hash` 指向前一条哈希 |
+| 旧批次重送不回退；冲突重送不改原记录 | 同哈希判定 duplicate/留痕；签名真实但业务不成立记 `conflicts` 且不上链；坏签名同表留痕 |
+| 中心重启接着核对 | 启动即 `_drain_pending`；链、待补、冲突全部持久化 |
+| 并发等价于某个完整办理顺序 | 中心/柜台各自全局 `RLock` + SQLite 事务串行化（8 并发同请求只产生一条记录） |
+
+## 中心 API
+
+| 方法/路径 | 说明 |
+|---|---|
+| `POST /categories` `{name}` / `GET /categories` | 类别登记/列表 |
+| `POST /equipment` `{code,name,category}` / `GET /equipment` | 器材按编号登记/列表（含状态与持有柜台） |
+| `POST /scenes` `{code,name,category}` / `GET /scenes` | 演示场景配置一种类别 |
+| `POST /counters` `{code,name}` / `GET /counters` | 柜台注册（返回 HMAC 密钥）/列表 |
+| `POST /vouchers` `{checkin_receipt_no,scene}` | 把既有签到回执登记为领用凭据 |
+| `POST /vouchers/assign` `{checkin_receipt_no,counter}` | 凭据分配给唯一柜台（重复同柜台幂等） |
+| `GET /vouchers` | 凭据及分配/核销状态 |
+| `POST /equipment/allocate` `{equipment,counter}` | 中央初配（仅 central 在库可配，生成 genesis） |
+| `GET /counters/{code}/provisioning` | 柜台预置包：库存/凭据/场景/全量密钥目录/全量器材主数据 |
+| `POST /sync/batch` `{batch_no,counter,records:[{record,signature,signer}]}` | 分批回传，返回 verified/pending/duplicate/conflict 逐条结果 |
+| `GET /equipment/{code}/chain` | **按器材编号**：已核对经手顺序、当前状态与持有柜台、待补交接及缺口原因 |
+| `GET /pending` / `GET /conflicts` / `GET /status` | 全量待补/冲突留痕/总览 |
+
+## 柜台 API（每台独立）
+
+| 方法/路径 | 说明 |
+|---|---|
+| `POST /provision` | 联网拉取预置资料并落盘（落盘后即可断网） |
+| `POST /mode` `{mode: online\|offline}` | 模拟断网/恢复；offline 下预置与回传被拒，借还验签照常 |
+| `POST /lend` `{request_id,equipment,checkin_receipt_no,return_counter}` | 断网借出，返回带签名的借出回执 |
+| `POST /return` `{request_id,lend_receipt,condition: ok\|damaged}` | 指定柜台断网验收归还 |
+| `POST /receipts/verify` `{lend_receipt}` | 只验回执真伪与要素，不改状态 |
+| `POST /sync` `{batch_no}` | 联网分批回传本台全部未回传记录（按批次号幂等） |
+| `GET /inventory` / `GET /vouchers` / `GET /records` / `GET /lends` / `GET /catalog` / `GET /status` | 本台库存/凭据/记录/借出台账/器材主数据/总览 |
+
+## 复跑例子主线（`run_example.sh` 实测输出）
+
+1. 中心登记光学类、场景 S1、柜台 A/B、器材 EQ-1、签到回执 R-G1/R-G2，EQ-1 初配甲台；
+2. 两台预置后切 offline；甲台凭 R-G1 借出 EQ-1 并指定乙台归还，同请求重放送回原回执；
+3. 乙台断网验签通过、验收完好（`state=available, at_counter=B`），当场凭 R-G2 再借出，新记录 `prev_hash` 正是验收记录哈希；
+4. **重启乙台进程**，原归还/借出请求重放均取原结果，不产生第二笔；
+5. 恢复联网后**乙台批次先到**：中心 `verified=0, pending=2`，已核对链仍只有 genesis，不被后段覆盖；
+6. **甲台批次后补**：自动成链，按编号查到 `allocation(CENTRAL) → lend(A) → return(B) → lend(B)`；
+7. **重启中心进程**：链完整、状态 `lent`、待补清零，可接着核对后续批次。
+
+### 手工 curl 速览
+
+```bash
+# 断网借出（甲台）
+curl -s -X POST localhost:8201/lend -d '{"request_id":"L1","equipment":"EQ-1",
+  "checkin_receipt_no":"R-G1","return_counter":"B"}'
+# 断网验收归还（乙台，body 里带甲台返回的整份 lend_receipt）
+curl -s -X POST localhost:8202/return -d '{"request_id":"R1","condition":"ok",
+  "lend_receipt":{...甲台开出的借出回执...}}'
+# 中心按器材编号核对
+curl -s localhost:8100/equipment/EQ-1/chain | jq '.verified_chain[] | {seq,kind,signer_counter_code}'
 ```
