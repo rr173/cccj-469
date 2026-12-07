@@ -8,6 +8,7 @@ Python + SQLite + 纯标准库 HTTP 后端，用**数据模拟**多块小展台�
 python3 server.py --port 8000 --db museum.db   # 启动后端
 python3 demo.py                                # 灯控完整示例（自检 60 项）
 python3 demo_booking.py                        # 停演改签完整示例（自检 113 项，含重启持久化）
+python3 demo_prepay.py                         # 预付款结算完整示例（自检 106 项，含部分退汇/并发/重启）
 ```
 
 ## 模型与需求对应
@@ -128,4 +129,98 @@ curl -s -X POST localhost:8000/sessions/A2/cancel
 curl -s localhost:8000/orders/1      # 查看 rebooking/eligible/suggested_session_ids
 # 5) 老师按建议或自选补场确认（联合校验不通过会 409 且保留原状态）
 curl -s localhost:8000/orders/1/rebook -d '{"sessions":["A3"]}'
+```
+
+---
+
+# 研学预付款结算（学校账户 / 模拟银行来款 / 退汇 / 核销 / 资金保障）
+
+学校先交研学预付款，几个团分次到馆。柜台按学校开**预付款账户**，把已有团单在**首次签到前**纳入账户并固定每个原站序的费用（整数分，允许 0 分）；只录入**模拟银行事实**（来款、退汇通知），不做任何真实支付。纳入账户的团须持有效票**且**该站费用获足额付款保障才能签到，签到回执与费用核销一起生效；未纳入的团单照常办理。
+
+## 资金恒等式（每笔来款）
+
+```
+实收净额 = 来款金额 − 累计退汇
+净支用   = 已入账支用(核销+补款) − 已冲回
+待用余额 = 实收净额 − 净支用          # 其中含“已保留给未来站”的标注金额
+```
+
+每轮办理（来款/退汇/纳入/签到/时钟前进）后对账户做一次完整重算，资金保障只是待用余额上的标注、每轮可挪动，因此上述恒等式始终成立。
+
+## 数据模型
+
+| 表 | 含义 |
+|---|---|
+| `prepay_accounts` / `prepay_enrollments` | 学校账户；团单纳入关系与纳入先后 `seq_no`（保障排队依据） |
+| `prepay_station_fees` | 纳入时固定的每原站序费用（允许 0 分，之后不改） |
+| `bank_inflows` | 模拟银行来款：流水编号、正整数金额、`general` 通用 / `directed` 限定单一团 |
+| `bank_refunds` | 退汇通知：独立流水编号，引用某笔来款，累计不超过该笔实收 |
+| `bank_journal` | 流水幂等账：同流水+同内容重放取回原结果，已用编号换内容 → 409 |
+| `fee_settlements` | 一站一次核销，与签到回执同生死；凭原站序重试取回原核销单 |
+| `fund_uses` | 每笔来款对每站的实付份额（核销/补款），带全局支用序号 `use_no` |
+| `fee_supplements` / `fee_reversals` | 自动补款；退汇冲回（历史回执与原核销单不改，记为未补款） |
+| `fund_reservations` | 资金保障标注（每轮重算，足额才保留；最晚结束时刻后释放） |
+
+## 关键规则与实现对应
+
+| 需求 | 实现 |
+|---|---|
+| 柜台按学校开账户；团单首次签到前纳入，固定每原站序费用，允许零分 | `POST /prepay-accounts`、`POST /prepay-accounts/{id}/enrollments`；已签到/已纳入 → 409 |
+| 来款可全账户通用，也可限定给一个团；登记流水编号、正整数金额与适用范围 | `bank_inflows.scope`；`directed` 必须指向本账户内团单，否则 404 |
+| 退汇有独立流水、引用某笔来款、正整数、累计不超过实收；合法退汇即使造成欠款也入账 | `POST /prepay-accounts/{id}/refunds`，超限 409 `refund_exceeds_inflow` |
+| 相同流水+内容重放取回原结果，已用编号不能改写 | `bank_journal` 指纹：命中返回原结果（`idempotent_replay=true`），指纹不符 409 `flow_no_reused` |
+| 签到按原合同校验票与时段；纳入团还须足额核销，回执与核销一起生效 | `checkin` 内先票/时段校验，再 `fee_settlements`+`fund_uses` 同事务写入，失败整体回滚 409 `payment_not_guaranteed` |
+| 一站只核销一次，凭原站序重试取回原回执与原核销单 | `fee_settlements UNIQUE(order_id,station_seq)`；重试响应附 `fee_settlement` |
+| 核销优先定向款、再通用款，同类按来款首次入账顺序 | `_applicable_inflows` 排序 `directed 优先, id 升序`；核销单 `shares` 可查各笔实付份额 |
+| 改签仍用原站序和费用 | 费用按 `order_stations.seq` 固定，与票的 `generation` 无关 |
+| 最晚结束时刻前未签到站（含等待补场）可保留保障；到达后释放 | `_reconcile_account` 对 `now >= latest_end_ms` 的团跳过保留并清空其标注 |
+| 部分退汇先扣未实际核销/补款的份额（含保留款），不足再从最近支用冲回，可只冲一部分 | `register_refund` 两段式：先 `unused_balance`，再按 `use_no DESC` 冲 `fund_uses` |
+| 冲回记为对应已签到站的未补款；历史回执与原核销单不改；补款被冲回同一分站费只欠一次 | `fee_reversals` 只追加；应补款 = `fee − 净支用`（按站单一口径，天然不重复） |
+| 每轮先用未支用款按原签到先后补欠款（同站先定向后通用，可部分补），再按纳入先后+站序足额保留剩余站费，排不开继续下一站 | `_reconcile_account` 阶段1补欠款、阶段2重排保障；每轮先清 `fund_reservations` 再重建 |
+| 查询可见每站保障状态、历史核销/补款/冲回、各笔来款未使用余额及其中已保留金额 | `GET /prepay-accounts/{id}/detail` 与 `GET /orders/{id}` 的 `prepay` 块 |
+| 付款保障变化不撤销票、签到或改签资格 | 退汇/重算只动资金表；票与 `checkins` 永不被资金逻辑修改 |
+| 并发等价于某个完整办理顺序、失败不留半笔、重启可继续 | 全局 `RLock` 串行化 + 异常 `rollback`；保障为派生状态，启动时按银行事实与历史核销重算 |
+
+## 预付款 API
+
+| 方法/路径 | 说明 |
+|---|---|
+| `POST /prepay-accounts` `{school}` | 柜台开账户 |
+| `GET /prepay-accounts` / `GET /prepay-accounts/{id}/detail` | 账户列表 / 完整核对（实收、待用、已核销、应补款、每笔来款余额与保留、逐站保障与历史） |
+| `POST /prepay-accounts/{id}/enrollments` `{order, fees:[分...] 或 {站序:分}}` | 首次签到前纳入团单并固定每原站序费用 |
+| `POST /prepay-accounts/{id}/inflows` `{flow_no, amount_cents, scope?, order?}` | 登记模拟银行来款（`scope` 默认 `general`） |
+| `POST /prepay-accounts/{id}/refunds` `{flow_no, ref_flow_no, amount_cents}` | 登记模拟银行退汇通知（自动冲回/重算保障） |
+| `POST /orders/{id}/checkin` | 纳入团签到时回执与核销同事务生效，响应附 `fee_settlement` |
+
+## 演练主线（demo_prepay.py，自检 106 项）
+
+1. 开账户、两团纳入并固定费用；来款 3×100 后按纳入先后/站序保留 3 个站，第 4 站排不开无保障。
+2. 老团第 1 站签到核销（IN-1 付 100，核销单可查份额、重试取回原单）；**部分退汇 IN-1 的 60**→ 冲回核销、产生欠款 → 自动用 IN-2 补款，**新团第 1 站保障被挪动消失**。
+3. 新来款 IN-4 恢复新团第 1 站保障；两团继续签到。
+4. **全额退回用于补款的来款 IN-2**：从最近支用开始先冲老团 2 站核销、再冲老团 1 站补款；同一分站费只欠一次，历史回执与原核销单不改，欠款逐站可核对。
+5. 再来款先补欠款；时钟到最晚结束时刻后未签到站保障释放、款仍留在账户内。
+6. 定向款优先、零分站核销、无保障拒签（票不撤销）、并发账目恒等、同流水并发重放只登记一次、重启后账目/回执/保障/补款历史继续可用。
+
+### 手工复跑（curl 风格）
+
+```bash
+python3 server.py --port 8000 --db museum.db
+# 1) 开账户、纳入团单 1（两站各 100 分）
+curl -s localhost:8000/prepay-accounts -d '{"school":"示例小学"}'
+curl -s localhost:8000/prepay-accounts/1/enrollments -d '{"order":1,"fees":[100,100]}'
+# 2) 登记两笔通用模拟来款
+curl -s localhost:8000/prepay-accounts/1/inflows -d '{"flow_no":"IN-1","amount_cents":100}'
+curl -s localhost:8000/prepay-accounts/1/inflows -d '{"flow_no":"IN-2","amount_cents":100}'
+# 3) 柜台核对：实收/待用/已核销/应补款、逐站保障
+curl -s localhost:8000/prepay-accounts/1/detail
+# 4) 进入签到时段后签到（回执与核销一起生效）
+curl -s -X POST localhost:8000/clock -d '{"set_ms":1000}'
+curl -s localhost:8000/orders/1/checkin
+# 5) 部分退汇 IN-1 的 60 分：自动冲回、补欠款、重排保障
+curl -s localhost:8000/prepay-accounts/1/refunds \
+  -d '{"flow_no":"RF-1","ref_flow_no":"IN-1","amount_cents":60}'
+# 6) 同流水同内容重放取回原结果；再查核对口径
+curl -s localhost:8000/prepay-accounts/1/refunds \
+  -d '{"flow_no":"RF-1","ref_flow_no":"IN-1","amount_cents":60}'
+curl -s localhost:8000/prepay-accounts/1/detail
 ```

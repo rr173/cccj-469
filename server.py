@@ -33,6 +33,15 @@ checkins 表与对应 /sessions、/orders 路由）：馆务为灯光场景登�
 场次停演撤销受影响团未签票并纳入改签，改签资格按“变动前有资格者优先、其余按
 首次登记先后”排队，用联合回溯排程保证所有有资格团能同时排满，确认补场或新登记
 团单都不得挤掉他人兑现资格所需的最后一套安排。该子系统不触发任何灯控。
+
+另有“研学预付款结算”子系统（见 prepay_accounts/bank_inflows/bank_refunds/
+fee_settlements/fund_uses/fee_supplements/fee_reversals/fund_reservations 表与
+/prepay-accounts 路由）：柜台按学校开账户，团单首次签到前纳入并固定每原站序费用
+（整数分，允许 0 分）；只录入模拟银行来款/退汇事实。纳入团持有效票且站点费用获
+足额付款保障才能签到，回执与核销同事务生效；退汇先冲未支用份额（含保留款），不足
+再从最近支用冲回并记为未补款；每轮自动按原签到先后补欠款、按纳入先后与站序重排
+资金保障，最晚结束时刻后释放未签到站保障。流水编号全局幂等，并发经全局锁串行化、
+失败整体回滚，保障为派生状态、重启后按银行事实重算。
 """
 import json
 import sqlite3
@@ -155,6 +164,101 @@ CREATE TABLE IF NOT EXISTS checkins (        -- 签到事实（停演/改签均�
   session_id INTEGER NOT NULL,
   receipt_no TEXT NOT NULL UNIQUE,           -- 回执编号：重试取回同一张
   checked_in_ms INTEGER NOT NULL
+);
+-- ===== 预付款结算：学校账户 / 银行来款 / 退汇 / 核销 / 补款 / 冲回 / 资金保障 =====
+CREATE TABLE IF NOT EXISTS prepay_accounts (        -- 柜台按学校开的预付款账户
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  school TEXT NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prepay_enrollments (     -- 团单纳入账户（首次签到前；纳入后每站费用固定）
+  account_id INTEGER NOT NULL REFERENCES prepay_accounts(id),
+  order_id INTEGER NOT NULL PRIMARY KEY REFERENCES group_orders(id),
+  seq_no INTEGER NOT NULL,                          -- 纳入先后（资金保障逐站排队依据）
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prepay_station_fees (    -- 纳入时固定的每原站序费用（允许 0 分）
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES prepay_accounts(id),
+  order_id INTEGER NOT NULL,
+  station_seq INTEGER NOT NULL,
+  fee_cents INTEGER NOT NULL,
+  UNIQUE(order_id, station_seq)
+);
+CREATE TABLE IF NOT EXISTS bank_inflows (           -- 模拟银行来款事实（只录入事实，不做真实支付）
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES prepay_accounts(id),
+  flow_no TEXT NOT NULL,                            -- 银行流水编号：全局不可改写
+  amount_cents INTEGER NOT NULL,                    -- 正整数（分）
+  scope TEXT NOT NULL,                              -- general=账户通用 / directed=限定单一团
+  directed_order_id INTEGER,                        -- scope=directed 时限定的团
+  created_ms INTEGER NOT NULL,
+  UNIQUE(account_id, flow_no)
+);
+CREATE TABLE IF NOT EXISTS bank_refunds (           -- 模拟银行退汇通知：引用某笔来款
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES prepay_accounts(id),
+  flow_no TEXT NOT NULL,
+  inflow_id INTEGER NOT NULL REFERENCES bank_inflows(id),
+  amount_cents INTEGER NOT NULL,                    -- 正整数；累计不得超过该笔实收
+  created_ms INTEGER NOT NULL,
+  UNIQUE(account_id, flow_no)
+);
+CREATE TABLE IF NOT EXISTS bank_journal (           -- 流水幂等账：相同流水+相同内容重送取回原结果
+  flow_no TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,                               -- inflow / refund
+  body_fingerprint TEXT NOT NULL,                   -- 内容指纹；已用编号换内容 -> 409
+  result_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fee_settlements (        -- 一站一次核销（凭原站序重试取回原回执）
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  order_id INTEGER NOT NULL,
+  station_seq INTEGER NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  receipt_no TEXT NOT NULL,                         -- 对应签到回执
+  created_ms INTEGER NOT NULL,
+  UNIQUE(order_id, station_seq)
+);
+CREATE TABLE IF NOT EXISTS fund_uses (              -- 每笔来款对每站的实际支用份额（核销/补款）
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  inflow_id INTEGER NOT NULL REFERENCES bank_inflows(id),
+  order_id INTEGER NOT NULL,
+  station_seq INTEGER NOT NULL,
+  use_kind TEXT NOT NULL,                           -- settlement / supplement
+  amount_cents INTEGER NOT NULL,
+  use_no INTEGER NOT NULL,                          -- 实际支用先后（冲回从最近一笔开始）
+  settlement_id INTEGER,
+  supplement_id INTEGER,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fee_supplements (        -- 补款：用未支用款补已发生的站费欠款
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  order_id INTEGER NOT NULL,
+  station_seq INTEGER NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fee_reversals (          -- 退汇冲回：历史回执/原核销单不改，记为未补款
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  refund_id INTEGER NOT NULL REFERENCES bank_refunds(id),
+  fund_use_id INTEGER NOT NULL REFERENCES fund_uses(id),
+  order_id INTEGER NOT NULL,
+  station_seq INTEGER NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fund_reservations (      -- 资金保障（每轮重算：足额才保留）
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  order_id INTEGER NOT NULL,
+  station_seq INTEGER NOT NULL,
+  inflow_id INTEGER NOT NULL REFERENCES bank_inflows(id),
+  amount_cents INTEGER NOT NULL,
+  UNIQUE(order_id, station_seq, inflow_id)
 );
 """
 
@@ -420,6 +524,9 @@ class App:
             self._set_meta("now", 0)
         # 服务重启后按持久化状态重算一次：团单、资格与回执均可继续使用
         self._recompute_eligibility(self.now())
+        # 预付款保障是派生状态：重启后按持久化的银行事实与历史核销重算一轮
+        for r in self.conn.execute("SELECT id FROM prepay_accounts ORDER BY id").fetchall():
+            self._reconcile_account(r["id"], self.now())
 
     # ---- 基础 ----
     def _meta(self, key):
@@ -1150,7 +1257,8 @@ class App:
                 "created_ms": o["created_ms"], "latest_end_ms": o["latest_end_ms"],
                 "now_ms": now, "rebooking": bool(o["rebooking"]),
                 "eligible": bool(o["eligible"]), "suggested_session_ids": suggestion,
-                "tickets": summary, "stations": stations}
+                "tickets": summary, "stations": stations,
+                "prepay": self._order_prepay_block(oid)}
 
     def list_orders(self):
         return [self.order_detail(r["id"]) for r in self.conn.execute(
@@ -1178,10 +1286,15 @@ class App:
             chk = self.conn.execute("SELECT * FROM checkins WHERE ticket_id=? ORDER BY id",
                                     (t_row["id"],)).fetchall()
             c0 = chk[0]
-            return {"order_id": oid, "station_seq": st_row["seq"], "retried": True,
-                    "receipt_no": c0["receipt_no"], "checked_in_ms": c0["checked_in_ms"],
-                    "session_id": t_row["session_id"],
-                    "session_code": self._session(t_row["session_id"])["code"]}
+            out = {"order_id": oid, "station_seq": st_row["seq"], "retried": True,
+                   "receipt_no": c0["receipt_no"], "checked_in_ms": c0["checked_in_ms"],
+                   "session_id": t_row["session_id"],
+                   "session_code": self._session(t_row["session_id"])["code"]}
+            # 纳入预付款账户的团：凭原站序重试，一并取回原核销结果（一站只核销一次）
+            if self.conn.execute("SELECT 1 FROM prepay_enrollments WHERE order_id=?",
+                                 (oid,)).fetchone():
+                out["fee_settlement"] = self._settlement_payload(oid, st_row["seq"])
+            return out
 
         if held_target is None:
             # 没有待签到票
@@ -1231,10 +1344,40 @@ class App:
         old = self.conn.execute("SELECT * FROM checkins WHERE ticket_id=?",
                                 (t["id"],)).fetchone()
         if old:
-            return {"order_id": oid, "station_seq": st["seq"], "retried": True,
+            resp = {"order_id": oid, "station_seq": st["seq"], "retried": True,
                     "receipt_no": old["receipt_no"], "checked_in_ms": old["checked_in_ms"],
                     "session_id": sess["id"], "session_code": sess["code"]}
+            # 纳入账户的团：凭原站序重试，一并取回原核销结果（一站只核销一次）
+            if self.conn.execute("SELECT 1 FROM prepay_enrollments WHERE order_id=?",
+                                 (oid,)).fetchone():
+                resp["fee_settlement"] = self._settlement_payload(oid, st["seq"])
+            return resp
         receipt_no = f"R-oid{oid}-seq{st['seq']}-t{t['id']}"
+        # 纳入预付款账户的团：票与时段通过原合同校验后，还须用当时分给该站的款
+        # 足额核销；签到回执与费用核销在同一事务内一起生效（失败不留半笔）。
+        enr = self.conn.execute("SELECT * FROM prepay_enrollments WHERE order_id=?",
+                                (oid,)).fetchone()
+        if enr:
+            aid = enr["account_id"]
+            fee = self._station_fee(aid, oid, st["seq"])
+            free = self._inflow_free_map(aid)
+            plan = self._plan_allocation(aid, oid, fee, free) if fee > 0 else []
+            if plan is None:
+                raise ApiError(409, "payment_not_guaranteed",
+                               "该站费用未获足额付款保障，不能签到；票与改签资格不受影响",
+                               fee_cents=fee,
+                               available_cents=sum(free.get(i["id"], 0)
+                                                   for i in self._applicable_inflows(aid, oid)),
+                               station_seq=st["seq"])
+            scur = self.conn.execute(
+                "INSERT INTO fee_settlements(account_id,order_id,station_seq,amount_cents,"
+                "receipt_no,created_ms) VALUES(?,?,?,?,?,?)",
+                (aid, oid, st["seq"], fee, receipt_no, now))
+            # 实际支用（先定向款、再通用款，同类按来款首次入账顺序）
+            got = self._allocate(aid, oid, st["seq"], fee, "settlement", now, free,
+                                 settlement_id=scur.lastrowid)
+            if got != fee:  # 预案与实写之间无其他写入（同锁），不可达
+                raise ApiError(500, "settlement_invariant", "核销实分与预案不一致")
         self.conn.execute(
             "UPDATE tickets SET status='checked_in', checked_in_ms=? WHERE id=?", (now, t["id"]))
         self.conn.execute(
@@ -1242,9 +1385,14 @@ class App:
             "checked_in_ms) VALUES(?,?,?,?,?,?)",
             (t["id"], oid, st["seq"], sess["id"], receipt_no, now))
         self.conn.commit()
-        return {"order_id": oid, "station_seq": st["seq"], "retried": False,
+        resp = {"order_id": oid, "station_seq": st["seq"], "retried": False,
                 "receipt_no": receipt_no, "checked_in_ms": now,
                 "session_id": sess["id"], "session_code": sess["code"]}
+        if enr:
+            # 该站保障转为实际核销；随后用释放出的未支用款补欠款、重排其余站保障
+            self._reconcile_account(enr["account_id"], now)
+            resp["fee_settlement"] = self._settlement_payload(oid, st["seq"])
+        return resp
 
     # ---- 老师：确认补场行程 ----
     def confirm_rebooking(self, oid, b):
@@ -1330,6 +1478,539 @@ class App:
                 "tickets": [{"seq": st["seq"], "session_id": s["id"], "code": s["code"],
                              "start_ms": s["start_ms"], "end_ms": s["end_ms"]}
                             for st, s in chosen]}
+
+    # ==================================================================
+    # 预付款结算：学校账户 / 纳入团单 / 银行来款 / 退汇 / 核销 / 补款 / 资金保障
+    #
+    # 资金恒等式（每笔来款）：
+    #   实收净额 = 来款金额 - 累计退汇
+    #   净支用   = 已入账支用(fund_uses) - 已冲回(fee_reversals)
+    #   未使用余额(待用) = 实收净额 - 净支用（其中含“已保留给未来站”的份额）
+    # 资金保障(fund_reservations) 只是未使用余额上的标注，每轮重算。
+    # ==================================================================
+
+    def _prepay_account(self, aid):
+        r = self.conn.execute("SELECT * FROM prepay_accounts WHERE id=?",
+                              (int(aid),)).fetchone()
+        if not r:
+            raise ApiError(404, "no_such_account", f"预付款账户 {aid} 不存在")
+        return r
+
+    def _station_fee(self, aid, oid, seq):
+        r = self.conn.execute(
+            "SELECT fee_cents FROM prepay_station_fees WHERE account_id=? AND order_id=? "
+            "AND station_seq=?", (aid, oid, seq)).fetchone()
+        if not r:
+            raise ApiError(404, "no_such_fee", "该团站未登记固定费用")
+        return r["fee_cents"]
+
+    def _fingerprint(self, payload):
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+    def _journal_check(self, flow_no, fingerprint):
+        """相同流水编号 + 相同内容重送 -> 取回原办理结果；编号换内容 -> 409。"""
+        row = self.conn.execute("SELECT * FROM bank_journal WHERE flow_no=?",
+                                (flow_no,)).fetchone()
+        if row is None:
+            return None
+        if row["body_fingerprint"] != fingerprint:
+            raise ApiError(409, "flow_no_reused",
+                           "该银行流水编号已用于不同内容的办理，已用编号不能改写",
+                           flow_no=flow_no, used_kind=row["kind"])
+        return json.loads(row["result_json"])
+
+    def _inflow_free_map(self, aid):
+        """每笔来款当前未使用余额（分）。保留款(fund_reservations)仍属未使用，
+        因为它只是标注、尚未实际支用。"""
+        free = {}
+        rows = self.conn.execute(
+            "SELECT bi.id, "
+            " bi.amount_cents "
+            " - COALESCE((SELECT SUM(rf.amount_cents) FROM bank_refunds rf "
+            "     WHERE rf.inflow_id=bi.id),0) "
+            " - COALESCE((SELECT SUM(u.amount_cents) FROM fund_uses u "
+            "     WHERE u.inflow_id=bi.id),0) "
+            " + COALESCE((SELECT SUM(rv.amount_cents) FROM fee_reversals rv "
+            "     JOIN fund_uses u2 ON u2.id=rv.fund_use_id WHERE u2.inflow_id=bi.id),0) AS bal "
+            "FROM bank_inflows bi WHERE bi.account_id=?", (aid,)).fetchall()
+        for r in rows:
+            free[r["id"]] = r["bal"]
+        return free
+
+    def _applicable_inflows(self, aid, oid):
+        """适用于本团的来款，先定向款（仅本团）后通用款，同类按首次入账顺序(id)。"""
+        return self.conn.execute(
+            "SELECT * FROM bank_inflows WHERE account_id=? AND "
+            "(scope='general' OR (scope='directed' AND directed_order_id=?)) "
+            "ORDER BY CASE scope WHEN 'directed' THEN 0 ELSE 1 END, id",
+            (aid, oid)).fetchall()
+
+    def _plan_allocation(self, aid, oid, amount, free):
+        """不写账的足额分配预案：返回 [(inflow_id, share)...]，排不开返回 None。"""
+        plan, remaining = [], amount
+        for inf in self._applicable_inflows(aid, oid):
+            if remaining <= 0:
+                break
+            avail = free.get(inf["id"], 0)
+            if avail <= 0:
+                continue
+            take = min(avail, remaining)
+            plan.append((inf["id"], take))
+            remaining -= take
+        return None if remaining > 0 else plan
+
+    def _allocate(self, aid, oid, seq, amount, kind, now, free,
+                  settlement_id=None, supplement_id=None):
+        """按先定向后通用、同类按入账顺序实际支用 amount，写 fund_uses 并扣减 free。
+        返回实分金额（补款允许只补一部分）。"""
+        remaining = amount
+        for inf in self._applicable_inflows(aid, oid):
+            if remaining <= 0:
+                break
+            avail = free.get(inf["id"], 0)
+            if avail <= 0:
+                continue
+            take = min(avail, remaining)
+            use_no = self.conn.execute(
+                "SELECT COALESCE(MAX(use_no),0)+1 n FROM fund_uses WHERE account_id=?",
+                (aid,)).fetchone()["n"]
+            self.conn.execute(
+                "INSERT INTO fund_uses(account_id,inflow_id,order_id,station_seq,use_kind,"
+                "amount_cents,use_no,settlement_id,supplement_id,created_ms) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (aid, inf["id"], oid, seq, kind, take, use_no,
+                 settlement_id, supplement_id, now))
+            free[inf["id"]] = avail - take
+            remaining -= take
+        return amount - remaining
+
+    def _reconcile_account(self, aid, now):
+        """一个账户一轮完整重算（来款/退汇/纳入/签到/时钟前进后调用）：
+        1) 先用适用的未支用款补已经发生的站费欠款：按原签到先后，同一站先定向款再
+           通用款，不足时可补一部分；
+        2) 再给未到最晚结束时刻的团保留剩余站费：按纳入先后及团内站序逐站处理，
+           每站足额才保留，排不开继续下一站。每轮可挪动此前保留但未支用的款。"""
+        self._prepay_account(aid)
+        free = self._inflow_free_map(aid)
+        # ---- 阶段1：补已发生站费欠款（按原签到先后）----
+        debts = self.conn.execute(
+            "SELECT e.order_id, c.station_seq, f.fee_cents, "
+            " COALESCE((SELECT SUM(fu.amount_cents) FROM fund_uses fu "
+            "   WHERE fu.order_id=e.order_id AND fu.station_seq=c.station_seq),0) AS used, "
+            " COALESCE((SELECT SUM(fr.amount_cents) FROM fee_reversals fr "
+            "   WHERE fr.order_id=e.order_id AND fr.station_seq=c.station_seq),0) AS rev "
+            "FROM prepay_enrollments e "
+            "JOIN checkins c ON c.order_id=e.order_id "
+            "JOIN prepay_station_fees f ON f.order_id=e.order_id "
+            "  AND f.station_seq=c.station_seq "
+            "ORDER BY c.checked_in_ms, c.id").fetchall()
+        for d in debts:
+            arrears = d["fee_cents"] - d["used"] + d["rev"]
+            if arrears <= 0:
+                continue
+            cur = self.conn.execute(
+                "INSERT INTO fee_supplements(account_id,order_id,station_seq,amount_cents,"
+                "created_ms) VALUES(?,?,?,0,?)", (aid, d["order_id"], d["station_seq"], now))
+            sid = cur.lastrowid
+            got = self._allocate(aid, d["order_id"], d["station_seq"], arrears,
+                                 "supplement", now, free, supplement_id=sid)
+            if got == 0:
+                self.conn.execute("DELETE FROM fee_supplements WHERE id=?", (sid,))
+            else:
+                self.conn.execute(
+                    "UPDATE fee_supplements SET amount_cents=? WHERE id=?", (got, sid))
+        # ---- 阶段2：重排资金保障（每轮先清空此前保留但未支用的款）----
+        self.conn.execute("DELETE FROM fund_reservations WHERE account_id=?", (aid,))
+        for e in self.conn.execute(
+                "SELECT * FROM prepay_enrollments WHERE account_id=? ORDER BY seq_no",
+                (aid,)).fetchall():
+            o = self._order(e["order_id"])
+            if now >= o["latest_end_ms"]:
+                continue  # 到达团单最晚结束时刻：尚未签到站的保障释放
+            for st in self._stations(e["order_id"]):
+                if self.conn.execute(
+                        "SELECT 1 FROM checkins WHERE order_id=? AND station_seq=?",
+                        (e["order_id"], st["seq"])).fetchone():
+                    continue  # 已签到站不再需要保障
+                fee = self._station_fee(aid, e["order_id"], st["seq"])
+                if fee <= 0:
+                    continue  # 零分费用站无需资金
+                plan = self._plan_allocation(aid, e["order_id"], fee, free)
+                if plan is None:
+                    continue  # 足额才保留，排不开就继续处理下一站
+                for iid, amt in plan:
+                    free[iid] -= amt
+                    self.conn.execute(
+                        "INSERT INTO fund_reservations(account_id,order_id,station_seq,"
+                        "inflow_id,amount_cents) VALUES(?,?,?,?,?)",
+                        (aid, e["order_id"], st["seq"], iid, amt))
+        self.conn.commit()
+
+    # ---- 柜台：开账户 ----
+    def create_prepay_account(self, b):
+        now = self.now()
+        school = str(b.get("school") or "").strip()
+        if not school:
+            raise ApiError(400, "bad_request", "需要 school（学校名称）")
+        cur = self.conn.execute(
+            "INSERT INTO prepay_accounts(school,created_ms) VALUES(?,?)", (school, now))
+        self.conn.commit()
+        return {"account_id": cur.lastrowid, "school": school, "created_ms": now}
+
+    def list_prepay_accounts(self):
+        out = []
+        for r in self.conn.execute(
+                "SELECT * FROM prepay_accounts ORDER BY id").fetchall():
+            d = dict(r)
+            d["order_ids"] = [x["order_id"] for x in self.conn.execute(
+                "SELECT order_id FROM prepay_enrollments WHERE account_id=? ORDER BY seq_no",
+                (r["id"],)).fetchall()]
+            out.append(d)
+        return out
+
+    # ---- 柜台：把已有团单纳入账户（首次签到前；固定每原站序费用）----
+    def enroll_order(self, aid, b):
+        now = self.now()
+        aid = self._prepay_account(aid)["id"]
+        oid = int(b["order"])
+        self._order(oid)
+        if self.conn.execute("SELECT 1 FROM prepay_enrollments WHERE order_id=?",
+                             (oid,)).fetchone():
+            raise ApiError(409, "order_already_enrolled", "该团单已纳入一个预付款账户")
+        if self.conn.execute("SELECT 1 FROM checkins WHERE order_id=?", (oid,)).fetchone():
+            raise ApiError(409, "order_already_checked_in",
+                           "已有签到记录的团单不能再纳入账户（须在首次签到前纳入）")
+        stations = self._stations(oid)
+        fees_in = b.get("fees")
+        seqs = [st["seq"] for st in stations]
+        if isinstance(fees_in, list):
+            if len(fees_in) != len(stations):
+                raise ApiError(400, "bad_request",
+                               "fees 数量须与团单站数一致", required=len(stations),
+                               given=len(fees_in))
+            fee_map = {st["seq"]: int(fees_in[i]) for i, st in enumerate(stations)}
+        elif isinstance(fees_in, dict):
+            try:
+                fee_map = {int(k): int(v) for k, v in fees_in.items()}
+            except (TypeError, ValueError):
+                raise ApiError(400, "bad_request", "fees 必须是 站序->费用(分) 的映射")
+            if set(fee_map.keys()) != set(seqs):
+                raise ApiError(400, "bad_request",
+                               "fees 的站序须与团单原站序完全一致", station_seqs=seqs)
+        else:
+            raise ApiError(400, "bad_request",
+                           "需要 fees：按原站序给出每站费用（整数分，允许 0）")
+        for seq, v in fee_map.items():
+            if v < 0:
+                raise ApiError(400, "bad_request", "每站费用须为非负整数分")
+        seq_no = self.conn.execute(
+            "SELECT COALESCE(MAX(seq_no),0)+1 n FROM prepay_enrollments WHERE account_id=?",
+            (aid,)).fetchone()["n"]
+        self.conn.execute(
+            "INSERT INTO prepay_enrollments(account_id,order_id,seq_no,created_ms) "
+            "VALUES(?,?,?,?)", (aid, oid, seq_no, now))
+        for st in stations:
+            self.conn.execute(
+                "INSERT INTO prepay_station_fees(account_id,order_id,station_seq,fee_cents) "
+                "VALUES(?,?,?,?)", (aid, oid, st["seq"], fee_map[st["seq"]]))
+        self.conn.commit()
+        self._reconcile_account(aid, now)  # 新团单进入保障排队
+        return {"account_id": aid, "order_id": oid, "enroll_seq_no": seq_no,
+                "fees": [{"station_seq": s, "fee_cents": fee_map[s]} for s in seqs]}
+
+    # ---- 柜台：登记模拟银行来款 ----
+    def register_inflow(self, aid, b):
+        now = self.now()
+        aid = self._prepay_account(aid)["id"]
+        flow_no = str(b.get("flow_no") or "").strip()
+        if not flow_no:
+            raise ApiError(400, "bad_request", "需要 flow_no（银行流水编号）")
+        amount = int(b["amount_cents"])
+        if amount <= 0:
+            raise ApiError(400, "bad_request", "来款金额必须为正整数分")
+        scope = b.get("scope", "general")
+        if scope not in ("general", "directed"):
+            raise ApiError(400, "bad_request", "scope 只能是 general 或 directed")
+        directed_order_id = None
+        if scope == "directed":
+            if b.get("order") is None:
+                raise ApiError(400, "bad_request",
+                               "scope=directed 时需要 order 指定限定的团单")
+            directed_order_id = int(b["order"])
+            if not self.conn.execute(
+                    "SELECT 1 FROM prepay_enrollments WHERE account_id=? AND order_id=?",
+                    (aid, directed_order_id)).fetchone():
+                raise ApiError(404, "order_not_in_account",
+                               "定向来款所限定的团单不在本账户内",
+                               order_id=directed_order_id)
+        fp = self._fingerprint({"kind": "inflow", "amount_cents": amount,
+                                "scope": scope, "order": directed_order_id})
+        dup = self._journal_check(flow_no, fp)
+        if dup is not None:
+            dup["idempotent_replay"] = True
+            return dup
+        cur = self.conn.execute(
+            "INSERT INTO bank_inflows(account_id,flow_no,amount_cents,scope,"
+            "directed_order_id,created_ms) VALUES(?,?,?,?,?,?)",
+            (aid, flow_no, amount, scope, directed_order_id, now))
+        iid = cur.lastrowid
+        result = {"inflow_id": iid, "account_id": aid, "flow_no": flow_no,
+                  "amount_cents": amount, "scope": scope,
+                  "directed_order_id": directed_order_id, "recorded_ms": now,
+                  "idempotent_replay": False}
+        self.conn.execute(
+            "INSERT INTO bank_journal(flow_no,kind,body_fingerprint,result_json) "
+            "VALUES(?,?,?,?)", (flow_no, "inflow", fp, json.dumps(result, ensure_ascii=False)))
+        self.conn.commit()
+        self._reconcile_account(aid, now)  # 新来款先补欠款、再排保障
+        return result
+
+    # ---- 柜台：登记模拟银行退汇通知 ----
+    def register_refund(self, aid, b):
+        now = self.now()
+        aid = self._prepay_account(aid)["id"]
+        flow_no = str(b.get("flow_no") or "").strip()
+        ref_flow = str(b.get("ref_flow_no") or "").strip()
+        if not flow_no or not ref_flow:
+            raise ApiError(400, "bad_request",
+                           "需要 flow_no（退汇通知流水）与 ref_flow_no（引用的来款流水）")
+        amount = int(b["amount_cents"])
+        if amount <= 0:
+            raise ApiError(400, "bad_request", "退汇金额必须为正整数分")
+        fp = self._fingerprint({"kind": "refund", "ref_flow_no": ref_flow,
+                                "amount_cents": amount})
+        # 幂等检查先于业务校验：合法退汇的重放即使累计已达上限也要取回原结果
+        dup = self._journal_check(flow_no, fp)
+        if dup is not None:
+            dup["idempotent_replay"] = True
+            return dup
+        inf = self.conn.execute(
+            "SELECT * FROM bank_inflows WHERE account_id=? AND flow_no=?",
+            (aid, ref_flow)).fetchone()
+        if not inf:
+            raise ApiError(404, "no_such_inflow",
+                           f"被退汇的来款流水 {ref_flow} 不存在")
+        refunded = self.conn.execute(
+            "SELECT COALESCE(SUM(amount_cents),0) s FROM bank_refunds WHERE inflow_id=?",
+            (inf["id"],)).fetchone()["s"]
+        if refunded + amount > inf["amount_cents"]:
+            raise ApiError(409, "refund_exceeds_inflow",
+                           "退汇累计不能超过该笔实收",
+                           ref_flow_no=ref_flow, inflow_amount_cents=inf["amount_cents"],
+                           already_refunded_cents=refunded, amount_cents=amount)
+        # 先算清账（此时新退汇尚未落库，free map 与净支用只反映既有银行事实）：
+        remaining = amount
+        free = self._inflow_free_map(aid)
+        # 第一步：先从这笔来款仍未实际核销也未用于补款的份额扣除（含暂时保留给
+        # 未来站的款——保障只是未使用余额上的标注）。
+        avail_unused = max(0, free.get(inf["id"], 0))
+        from_free = min(remaining, avail_unused)
+        remaining -= from_free
+        # 第二步：不足部分从该来款已经支用且尚未冲回的份额扣除，从最近实际支用的
+        # 一笔开始冲回，允许只冲回一部分。
+        reversal_plan = []
+        if remaining > 0:
+            uses = self.conn.execute(
+                "SELECT u.*, COALESCE((SELECT SUM(rv.amount_cents) FROM fee_reversals rv "
+                "  WHERE rv.fund_use_id=u.id),0) AS rev FROM fund_uses u "
+                "WHERE u.inflow_id=? ORDER BY u.use_no DESC, u.id DESC",
+                (inf["id"],)).fetchall()
+            for u in uses:
+                if remaining <= 0:
+                    break
+                outstanding = u["amount_cents"] - u["rev"]
+                if outstanding <= 0:
+                    continue
+                rv = min(outstanding, remaining)
+                reversal_plan.append((u, rv))
+                remaining -= rv
+        if remaining > 0:
+            # 恒等式保证不可达：退汇 <= 实收，而实收 = 未使用余额 + 净支用
+            raise ApiError(500, "refund_broken_invariant",
+                           "退汇金额超过该来款可用与净支用之和")
+        # 账算平后再落库（失败整体回滚，不留半笔）
+        cur = self.conn.execute(
+            "INSERT INTO bank_refunds(account_id,flow_no,inflow_id,amount_cents,created_ms) "
+            "VALUES(?,?,?,?,?)", (aid, flow_no, inf["id"], amount, now))
+        rid = cur.lastrowid
+        reversals = []
+        for u, rv in reversal_plan:
+            self.conn.execute(
+                "INSERT INTO fee_reversals(account_id,refund_id,fund_use_id,order_id,"
+                "station_seq,amount_cents,created_ms) VALUES(?,?,?,?,?,?,?)",
+                (aid, rid, u["id"], u["order_id"], u["station_seq"], rv, now))
+            reversals.append({"order_id": u["order_id"], "station_seq": u["station_seq"],
+                              "amount_cents": rv, "use_kind": u["use_kind"],
+                              "fund_use_id": u["id"]})
+        result = {"refund_id": rid, "account_id": aid, "flow_no": flow_no,
+                  "ref_flow_no": ref_flow, "inflow_id": inf["id"],
+                  "amount_cents": amount, "deducted_from_unused_cents": from_free,
+                  "reversals": reversals, "recorded_ms": now,
+                  "idempotent_replay": False}
+        self.conn.execute(
+            "INSERT INTO bank_journal(flow_no,kind,body_fingerprint,result_json) "
+            "VALUES(?,?,?,?)", (flow_no, "refund", fp, json.dumps(result, ensure_ascii=False)))
+        self.conn.commit()
+        # 合法退汇是已经发生的银行事实，即使造成欠款也须入账；
+        # 重算：尝试用其他未支用款补欠款，并释放/重排资金保障。
+        self._reconcile_account(aid, now)
+        return result
+
+    def _settlement_payload(self, oid, seq):
+        s = self.conn.execute(
+            "SELECT * FROM fee_settlements WHERE order_id=? AND station_seq=?",
+            (oid, seq)).fetchone()
+        if not s:
+            return None
+        shares = []
+        for u in self.conn.execute(
+                "SELECT u.amount_cents, u.use_kind, i.id AS inflow_id, i.flow_no, i.scope "
+                "FROM fund_uses u JOIN bank_inflows i ON i.id=u.inflow_id "
+                "WHERE u.settlement_id=? ORDER BY u.use_no", (s["id"],)).fetchall():
+            shares.append({"inflow_id": u["inflow_id"], "flow_no": u["flow_no"],
+                           "scope": u["scope"], "amount_cents": u["amount_cents"]})
+        return {"settlement_id": s["id"], "station_seq": seq,
+                "fee_cents": s["amount_cents"], "receipt_no": s["receipt_no"],
+                "created_ms": s["created_ms"], "shares": shares}
+
+    def _order_prepay_block(self, oid):
+        e = self.conn.execute("SELECT * FROM prepay_enrollments WHERE order_id=?",
+                              (oid,)).fetchone()
+        if not e:
+            return None
+        aid = e["account_id"]
+        stations = []
+        for st in self._stations(oid):
+            seq = st["seq"]
+            fee = self._station_fee(aid, oid, seq)
+            used = self.conn.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) s FROM fund_uses "
+                "WHERE order_id=? AND station_seq=?", (oid, seq)).fetchone()["s"]
+            rev = self.conn.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) s FROM fee_reversals "
+                "WHERE order_id=? AND station_seq=?", (oid, seq)).fetchone()["s"]
+            reserved = self.conn.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) s FROM fund_reservations "
+                "WHERE order_id=? AND station_seq=?", (oid, seq)).fetchone()["s"]
+            checked = self.conn.execute(
+                "SELECT 1 FROM checkins WHERE order_id=? AND station_seq=?",
+                (oid, seq)).fetchone() is not None
+            # 应补款只针对已经签到（站费已发生）的站
+            arrears = max(0, fee - used + rev) if checked else 0
+            guaranteed = checked or fee == 0 or reserved == fee
+            stations.append({"station_seq": seq, "fee_cents": fee,
+                             "checked_in": checked, "guaranteed": guaranteed,
+                             "reserved_cents": reserved,
+                             "paid_cents": used - rev, "arrears_cents": arrears})
+        return {"account_id": aid, "enroll_seq_no": e["seq_no"], "stations": stations}
+
+    # ---- 柜台：账户核对查询（实收 / 待用 / 已核销 / 应补款）----
+    def account_detail(self, aid):
+        now = self.now()
+        acc = self._prepay_account(aid)
+        aid = acc["id"]
+        inflows = []
+        for i in self.conn.execute(
+                "SELECT * FROM bank_inflows WHERE account_id=? ORDER BY id", (aid,)).fetchall():
+            refunded = self.conn.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) s FROM bank_refunds WHERE inflow_id=?",
+                (i["id"],)).fetchone()["s"]
+            used = self.conn.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) s FROM fund_uses WHERE inflow_id=?",
+                (i["id"],)).fetchone()["s"]
+            rev = self.conn.execute(
+                "SELECT COALESCE(SUM(rv.amount_cents),0) s FROM fee_reversals rv "
+                "JOIN fund_uses u ON u.id=rv.fund_use_id WHERE u.inflow_id=?",
+                (i["id"],)).fetchone()["s"]
+            reserved = self.conn.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) s FROM fund_reservations WHERE inflow_id=?",
+                (i["id"],)).fetchone()["s"]
+            refunds = [dict(r) for r in self.conn.execute(
+                "SELECT id, flow_no, amount_cents, created_ms FROM bank_refunds "
+                "WHERE inflow_id=? ORDER BY id", (i["id"],)).fetchall()]
+            net_received = i["amount_cents"] - refunded
+            unused = net_received - used + rev
+            inflows.append({"inflow_id": i["id"], "flow_no": i["flow_no"],
+                            "amount_cents": i["amount_cents"], "scope": i["scope"],
+                            "directed_order_id": i["directed_order_id"],
+                            "recorded_ms": i["created_ms"],
+                            "refunded_cents": refunded, "refunds": refunds,
+                            "net_received_cents": net_received,
+                            "used_cents": used, "reversed_cents": rev,
+                            "unused_balance_cents": unused,
+                            "reserved_cents": reserved})
+        orders = []
+        total_settled = total_supplemented = total_reversed = total_arrears = 0
+        total_reserved = 0
+        for e in self.conn.execute(
+                "SELECT * FROM prepay_enrollments WHERE account_id=? ORDER BY seq_no",
+                (aid,)).fetchall():
+            oid = e["order_id"]
+            o = self._order(oid)
+            st_items = []
+            for st in self._stations(oid):
+                seq = st["seq"]
+                fee = self._station_fee(aid, oid, seq)
+                checked = self.conn.execute(
+                    "SELECT 1 FROM checkins WHERE order_id=? AND station_seq=?",
+                    (oid, seq)).fetchone() is not None
+                used = self.conn.execute(
+                    "SELECT COALESCE(SUM(amount_cents),0) s FROM fund_uses "
+                    "WHERE order_id=? AND station_seq=?", (oid, seq)).fetchone()["s"]
+                rev = self.conn.execute(
+                    "SELECT COALESCE(SUM(amount_cents),0) s FROM fee_reversals "
+                    "WHERE order_id=? AND station_seq=?", (oid, seq)).fetchone()["s"]
+                # 应补款只针对已经签到（站费已发生）的站；未签到站由资金保障覆盖
+                arrears = max(0, fee - used + rev) if checked else 0
+                total_arrears += arrears
+                reservation = [{"inflow_id": r["inflow_id"],
+                                "flow_no": self.conn.execute(
+                                    "SELECT flow_no FROM bank_inflows WHERE id=?",
+                                    (r["inflow_id"],)).fetchone()["flow_no"],
+                                "amount_cents": r["amount_cents"]}
+                               for r in self.conn.execute(
+                                    "SELECT * FROM fund_reservations WHERE order_id=? "
+                                    "AND station_seq=? ORDER BY id", (oid, seq)).fetchall()]
+                reserved_sum = sum(r["amount_cents"] for r in reservation)
+                total_reserved += reserved_sum
+                supplements = [dict(r) for r in self.conn.execute(
+                    "SELECT id, amount_cents, created_ms FROM fee_supplements "
+                    "WHERE order_id=? AND station_seq=? ORDER BY id", (oid, seq)).fetchall()]
+                total_supplemented += sum(r["amount_cents"] for r in supplements)
+                reversals = [dict(r) for r in self.conn.execute(
+                    "SELECT id, fund_use_id, amount_cents, created_ms FROM fee_reversals "
+                    "WHERE order_id=? AND station_seq=? ORDER BY id", (oid, seq)).fetchall()]
+                total_reversed += sum(r["amount_cents"] for r in reversals)
+                st_items.append({
+                    "station_seq": seq, "fee_cents": fee, "checked_in": checked,
+                    "guaranteed": checked or fee == 0 or reserved_sum == fee,
+                    "reserved_cents": reserved_sum, "reservation": reservation,
+                    "settlement": self._settlement_payload(oid, seq),
+                    "supplements": supplements, "reversals": reversals,
+                    "paid_cents": used - rev, "arrears_cents": arrears})
+                if checked:
+                    total_settled += fee
+            orders.append({"order_id": oid, "name": o["name"],
+                           "enroll_seq_no": e["seq_no"],
+                           "latest_end_ms": o["latest_end_ms"],
+                           "guarantee_open": now < o["latest_end_ms"],
+                           "stations": st_items})
+        gross = sum(i["amount_cents"] for i in inflows)
+        refunded_all = sum(i["refunded_cents"] for i in inflows)
+        net_all = gross - refunded_all
+        unused_all = sum(i["unused_balance_cents"] for i in inflows)
+        return {"account_id": aid, "school": acc["school"], "now_ms": now,
+                "summary": {
+                    "received_cents": gross,                 # 来款总额
+                    "refunded_cents": refunded_all,          # 累计退汇
+                    "net_received_cents": net_all,           # 实收（银行事实净额）
+                    "settled_cents": total_settled,          # 已核销
+                    "supplemented_cents": total_supplemented,  # 已补款
+                    "reversed_cents": total_reversed,        # 累计冲回
+                    "outstanding_arrears_cents": total_arrears,  # 应补款
+                    "reserved_cents": total_reserved,        # 待用款中已保留的金额
+                    "unused_balance_cents": unused_all},      # 待用（未使用余额）
+                "inflows": inflows, "orders": orders}
 
     # ---- 查询 ----
     def zone_status(self, zone_id):
@@ -1442,7 +2123,13 @@ def make_handler(app):
                         "DELETE FROM scenes; DELETE FROM booth_zones; DELETE FROM booths; "
                         "DELETE FROM lights; DELETE FROM zones; DELETE FROM takeover; "
                         "DELETE FROM checkins; DELETE FROM tickets; DELETE FROM order_stations; "
-                        "DELETE FROM group_orders; DELETE FROM show_sessions; DELETE FROM meta;")
+                        "DELETE FROM group_orders; DELETE FROM show_sessions; "
+                        "DELETE FROM fee_reversals; DELETE FROM fund_reservations; "
+                        "DELETE FROM fee_supplements; DELETE FROM fund_uses; "
+                        "DELETE FROM fee_settlements; DELETE FROM bank_journal; "
+                        "DELETE FROM bank_refunds; DELETE FROM bank_inflows; "
+                        "DELETE FROM prepay_station_fees; DELETE FROM prepay_enrollments; "
+                        "DELETE FROM prepay_accounts; DELETE FROM meta;")
                     app._set_meta("now", 0)
                     return {"reset": True}
                 if method == "POST" and seg == ["zones"]:
@@ -1498,6 +2185,23 @@ def make_handler(app):
                 if method == "POST" and len(seg) == 3 and seg[0] == "orders" \
                         and seg[2] == "rebook":
                     return app.confirm_rebooking(int(seg[1]), body)
+                # ---- 预付款结算 ----
+                if method == "POST" and seg == ["prepay-accounts"]:
+                    return app.create_prepay_account(body)
+                if method == "GET" and seg == ["prepay-accounts"]:
+                    return app.list_prepay_accounts()
+                if method == "GET" and len(seg) == 3 and seg[0] == "prepay-accounts" \
+                        and seg[2] == "detail":
+                    return app.account_detail(int(seg[1]))
+                if method == "POST" and len(seg) == 3 and seg[0] == "prepay-accounts" \
+                        and seg[2] == "enrollments":
+                    return app.enroll_order(int(seg[1]), body)
+                if method == "POST" and len(seg) == 3 and seg[0] == "prepay-accounts" \
+                        and seg[2] == "inflows":
+                    return app.register_inflow(int(seg[1]), body)
+                if method == "POST" and len(seg) == 3 and seg[0] == "prepay-accounts" \
+                        and seg[2] == "refunds":
+                    return app.register_refund(int(seg[1]), body)
                 if method == "GET" and seg == ["clock"]:
                     return {"now_ms": app.now()}
                 if method == "POST" and seg == ["clock"]:
@@ -1513,6 +2217,10 @@ def make_handler(app):
                     app._set_meta("now", now)
                     # 时钟前进可能使未签到票失效，并改变补场可行性与排队次序
                     app._recompute_eligibility(now)
+                    # 时钟前进也可能释放/保留预付款资金保障（最晚结束时刻、补欠款）
+                    for r in app.conn.execute(
+                            "SELECT id FROM prepay_accounts ORDER BY id").fetchall():
+                        app._reconcile_account(r["id"], now)
                     return {"now_ms": now}
             raise ApiError(404, "not_found", f"未知路由 {method} /{'/'.join(seg)}")
 
@@ -1520,16 +2228,20 @@ def make_handler(app):
             try:
                 self._send(200, self._route("GET"))
             except ApiError as e:
+                app.conn.rollback()
                 self._send(e.status, e.payload)
             except Exception as e:  # noqa
+                app.conn.rollback()
                 self._send(500, {"error": "internal", "message": str(e)})
 
         def do_POST(self):
             try:
                 self._send(200, self._route("POST"))
             except ApiError as e:
+                app.conn.rollback()
                 self._send(e.status, e.payload)
             except Exception as e:  # noqa
+                app.conn.rollback()
                 self._send(500, {"error": "internal", "message": str(e)})
 
         def log_message(self, *args):
