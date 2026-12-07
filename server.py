@@ -26,11 +26,18 @@
     已确认段不能重演。
  8. 窗口已超的实际反馈仍记录并单独标记(flagged=1)，在窗口消解出足够
     安全时间前禁止新点亮（earliest_start 自动给出还需等待的毫秒数）。
+
+另有“停演改签”子系统（见 show_sessions/group_orders/order_stations/tickets/
+checkins 表与对应 /sessions、/orders 路由）：馆务为灯光场景登记多个带独立编号、
+起止毫秒与人数上限的演示场次；学校团单整团占座、在左闭右开时段内顺序签到；
+场次停演撤销受影响团未签票并纳入改签，改签资格按“变动前有资格者优先、其余按
+首次登记先后”排队，用联合回溯排程保证所有有资格团能同时排满，确认补场或新登记
+团单都不得挤掉他人兑现资格所需的最后一套安排。该子系统不触发任何灯控。
 """
 import json
 import sqlite3
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 INF = 10 ** 18
 
@@ -94,6 +101,60 @@ CREATE TABLE IF NOT EXISTS takeover (
   started_ms INTEGER NOT NULL,
   ended_ms INTEGER,
   active INTEGER NOT NULL DEFAULT 1
+);
+-- ===== 停演改签：演示场次 / 团单 / 票 / 签到回执 =====
+CREATE TABLE IF NOT EXISTS show_sessions (   -- 挂在已有灯光场景下的演示场次
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scene_id INTEGER NOT NULL REFERENCES scenes(id),
+  code TEXT NOT NULL UNIQUE,                  -- 独立编号
+  start_ms INTEGER NOT NULL,                  -- 起始毫秒（左闭）
+  end_ms INTEGER NOT NULL,                    -- 结束毫秒（右开）
+  capacity INTEGER NOT NULL,                  -- 人数上限
+  status TEXT NOT NULL DEFAULT 'scheduled',   -- scheduled / cancelled
+  created_ms INTEGER NOT NULL,
+  cancelled_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS group_orders (    -- 学校团单
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT,
+  headcount INTEGER NOT NULL,                -- 整团人数
+  latest_end_ms INTEGER NOT NULL,            -- 团单最晚结束时刻（改签同样受此约束）
+  created_ms INTEGER NOT NULL,               -- 首次登记时刻（改签排队次序依据）
+  rebooking INTEGER NOT NULL DEFAULT 0,      -- 是否处于待改签
+  eligible INTEGER NOT NULL DEFAULT 0,       -- 当前是否有改签资格（存在可行补场）
+  suggestion TEXT                            -- 最近一轮排定的建议补场 session id JSON
+);
+CREATE TABLE IF NOT EXISTS order_stations (  -- 团单依次参观的站（站与原场景绑定，永不改变）
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL REFERENCES group_orders(id),
+  seq INTEGER NOT NULL,
+  scene_id INTEGER NOT NULL REFERENCES scenes(id),
+  original_session_id INTEGER NOT NULL REFERENCES show_sessions(id),
+  UNIQUE(order_id, seq)
+);
+CREATE TABLE IF NOT EXISTS tickets (         -- 每站一张票：整团在同一场次占座
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL REFERENCES group_orders(id),
+  station_seq INTEGER NOT NULL,
+  scene_id INTEGER NOT NULL,
+  session_id INTEGER NOT NULL REFERENCES show_sessions(id),
+  generation INTEGER NOT NULL DEFAULT 1,     -- 1=原票，>1=第 N 轮改签票
+  kind TEXT NOT NULL,                        -- original / replacement
+  headcount INTEGER NOT NULL,                -- 占座人数快照
+  status TEXT NOT NULL,                      -- held / checked_in / revoked / expired
+  created_ms INTEGER NOT NULL,
+  checked_in_ms INTEGER,
+  revoked_ms INTEGER,
+  revoked_reason TEXT
+);
+CREATE TABLE IF NOT EXISTS checkins (        -- 签到事实（停演/改签均不删除）
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ticket_id INTEGER NOT NULL,
+  order_id INTEGER NOT NULL,
+  station_seq INTEGER NOT NULL,
+  session_id INTEGER NOT NULL,
+  receipt_no TEXT NOT NULL UNIQUE,           -- 回执编号：重试取回同一张
+  checked_in_ms INTEGER NOT NULL
 );
 """
 
@@ -352,10 +413,13 @@ class App:
     def __init__(self, db_path):
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(SCHEMA)
         self.lock = threading.RLock()
         if self._meta("now") is None:
             self._set_meta("now", 0)
+        # 服务重启后按持久化状态重算一次：团单、资格与回执均可继续使用
+        self._recompute_eligibility(self.now())
 
     # ---- 基础 ----
     def _meta(self, key):
@@ -716,6 +780,557 @@ class App:
                 "pending_verification": False,
                 "flagged_window_exceeded": flagged_any}
 
+    # ==================================================================
+    # 停演改签：演示场次 / 团单 / 占座 / 签到 / 停演 / 改签
+    # ==================================================================
+
+    # ---- 基础读取 ----
+    def _session(self, ident):
+        if isinstance(ident, int) or (isinstance(ident, str) and str(ident).isdigit()):
+            r = self.conn.execute("SELECT * FROM show_sessions WHERE id=?",
+                                  (int(ident),)).fetchone()
+        else:
+            r = self.conn.execute("SELECT * FROM show_sessions WHERE code=?",
+                                  (str(ident),)).fetchone()
+        if not r:
+            raise ApiError(404, "no_such_session", f"场次 {ident} 不存在")
+        return r
+
+    def _order(self, oid):
+        r = self.conn.execute("SELECT * FROM group_orders WHERE id=?", (int(oid),)).fetchone()
+        if not r:
+            raise ApiError(404, "no_such_order", f"团单 {oid} 不存在")
+        return r
+
+    def _stations(self, oid):
+        return self.conn.execute(
+            "SELECT * FROM order_stations WHERE order_id=? ORDER BY seq", (oid,)).fetchall()
+
+    def _latest_ticket(self, oid, seq):
+        return self.conn.execute(
+            "SELECT * FROM tickets WHERE order_id=? AND station_seq=? "
+            "ORDER BY generation DESC, id DESC LIMIT 1", (oid, seq)).fetchone()
+
+    def _active_ticket(self, oid, seq):
+        t = self._latest_ticket(oid, seq)
+        if t and t["status"] in ("held", "checked_in"):
+            return t
+        return None
+
+    def _active_loads(self, extra=None):
+        """各场次当前有效占座（held + 已签到）。extra: {session_id: 人数} 试探性加座。"""
+        loads = {}
+        for r in self.conn.execute(
+                "SELECT session_id, SUM(headcount) s FROM tickets "
+                "WHERE status IN ('held','checked_in') GROUP BY session_id"):
+            loads[r["session_id"]] = r["s"]
+        for sid, n in (extra or {}).items():
+            loads[sid] = loads.get(sid, 0) + n
+        return loads
+
+    def _materialize_expirations(self, now):
+        """若下一站已经结束仍未签到，余下原票失效（惰性物化，时钟只向前）。"""
+        changed = 0
+        rows = self.conn.execute(
+            "SELECT o.id oid, o.rebooking FROM group_orders o WHERE 1=1").fetchall()
+        for r in rows:
+            oid = r["oid"]
+            if r["rebooking"]:
+                continue  # 待改签团没有有效票，无票可失效
+            stations = self._stations(oid)
+            first_open = None
+            for st in stations:
+                t = self._active_ticket(oid, st["seq"])
+                if t and t["status"] == "held":
+                    first_open = (st, t)
+                    break
+            if first_open is None:
+                continue
+            st, t = first_open
+            sess = self.conn.execute("SELECT * FROM show_sessions WHERE id=?",
+                                     (t["session_id"],)).fetchone()
+            if sess["end_ms"] <= now:
+                cur = self.conn.execute(
+                    "UPDATE tickets SET status='expired' WHERE order_id=? AND status='held'",
+                    (oid,))
+                changed += cur.rowcount
+        if changed:
+            self.conn.commit()
+        return changed
+
+    # ---- 补场排程 ----
+    def _chain_candidates(self, oid, headcount, latest_end, now, loads):
+        """枚举该团在给定占座下所有可行的完整补场链（仅 revoked/expired 站需要排）。
+        每条链为 session id 列表；已签到/仍持票站作为顺序锚点不重排。
+        候选按结束时刻升序，使越早越省空间的排法优先返回。"""
+        stations = self._stations(oid)
+        # 每站可行候选
+        per_station, prev_end = [], None
+        for st in stations:
+            t = self._latest_ticket(oid, st["seq"])
+            if t and t["status"] in ("checked_in", "held"):
+                cs = self.conn.execute("SELECT * FROM show_sessions WHERE id=?",
+                                       (t["session_id"],)).fetchone()
+                prev_end = cs["end_ms"]
+                continue
+            lower = now if prev_end is None else max(now, prev_end)
+            rows = self.conn.execute(
+                "SELECT * FROM show_sessions WHERE scene_id=? AND status='scheduled' "
+                "AND start_ms >= ? ORDER BY end_ms, start_ms, id",
+                (st["scene_id"], lower)).fetchall()
+            cands = [s for s in rows
+                     if s["end_ms"] <= latest_end and
+                     loads.get(s["id"], 0) + headcount <= s["capacity"]]
+            if not cands:
+                return []
+            per_station.append(cands)
+        chains = [[]]
+        prev_ends = [None]
+        for cands in per_station:
+            new_chains, new_ends = [], []
+            for chain, pe in zip(chains, prev_ends):
+                for s in cands:
+                    if pe is not None and s["start_ms"] < pe:
+                        continue
+                    new_chains.append(chain + [s["id"]])
+                    new_ends.append(s["end_ms"])
+            chains, prev_ends = new_chains, new_ends
+            if not chains:
+                return []
+        # 去重并按“总结束尽早”排序
+        uniq = sorted({tuple(c) for c in chains},
+                      key=lambda c: (len(c), c[-1] if c else 0))
+        return [list(c) for c in uniq]
+
+    def _greedy_chain(self, oid, headcount, latest_end, anchor_end, now, loads):
+        """单团贪心：取每站结束最早且放得下的候选，构成一条可行链；排不开返回 None。"""
+        chains = self._chain_candidates(oid, headcount, latest_end, now, loads)
+        return chains[0] if chains else None
+
+    def _joint_schedule(self, groups, now, base_loads):
+        """联合回溯排程：按给定团顺序，为每个团选一条完整补场链，使所有团能同时排满。
+        前团的每条试探占座都计入后团约束；返回 {order_id: [session_id...]}，失败返回 None。
+        每团候选按结束时刻升序，优先尝试最省空间的排法。"""
+        loads = dict(base_loads)
+        result = {}
+
+        def dfs(i):
+            if i == len(groups):
+                return True
+            o = groups[i]
+            for chain in self._chain_candidates(o["id"], o["headcount"],
+                                                o["latest_end_ms"], now, loads):
+                # 试探占座
+                for sid in chain:
+                    loads[sid] = loads.get(sid, 0) + o["headcount"]
+                result[o["id"]] = chain
+                if dfs(i + 1):
+                    return True
+                for sid in chain:
+                    loads[sid] -= o["headcount"]
+                    if loads[sid] == 0:
+                        del loads[sid]
+                result.pop(o["id"], None)
+            return False
+
+        return result if dfs(0) else None
+
+    def _joint_pass(self, eligible_rows, now, base_loads):
+        """在保留有效原票的前提下，所有有资格团能否同时排出各自完整补场。"""
+        return self._joint_schedule(list(eligible_rows), now, base_loads) is not None
+
+    def _recompute_eligibility(self, now):
+        """场次登记 / 停演 / 时钟前进后重算改签资格。
+        先考虑变动前已有资格的团，再考虑其他待改签团；每组按首次登记先后。
+        在保留有效原票与本轮已接纳团的前提下，能同时为大家排出完整补场才给资格。"""
+        self._materialize_expirations(now)
+        rows = self.conn.execute(
+            "SELECT o.*, COALESCE((SELECT s.end_ms FROM tickets t "
+            "  JOIN show_sessions s ON s.id=t.session_id "
+            "  WHERE t.order_id=o.id AND t.status='checked_in' "
+            "  ORDER BY t.station_seq DESC LIMIT 1), 0) AS anchor_end "
+            "FROM group_orders o WHERE o.rebooking=1 ORDER BY o.created_ms, o.id").fetchall()
+        tier1 = [r for r in rows if r["eligible"]]
+        tier2 = [r for r in rows if not r["eligible"]]
+        accepted, suggestions = [], {}
+        base = self._active_loads()
+        for r in tier1 + tier2:
+            # 在保留有效原票与本轮已接纳团的前提下，加入该团后仍能联合排满才给资格
+            sol = self._joint_schedule(accepted + [r], now, base)
+            if sol is not None:
+                accepted.append(r)
+                suggestions.update(sol)
+        eligible_ids = set(suggestions)
+        for r in rows:
+            if r["id"] in eligible_ids:
+                self.conn.execute(
+                    "UPDATE group_orders SET eligible=1, suggestion=? WHERE id=?",
+                    (json.dumps(suggestions[r["id"]]), r["id"]))
+            else:
+                self.conn.execute(
+                    "UPDATE group_orders SET eligible=0, suggestion=NULL WHERE id=?",
+                    (r["id"],))
+        self.conn.commit()
+
+    # ---- 馆务：登记演示场次 ----
+    def create_session(self, b):
+        now = self.now()
+        scene = self.conn.execute("SELECT * FROM scenes WHERE id=?",
+                                  (int(b["scene"]),)).fetchone()
+        if not scene:
+            raise ApiError(404, "no_such_scene", f"场景 {b.get('scene')} 不存在")
+        start, end = int(b["start_ms"]), int(b["end_ms"])
+        cap = int(b["capacity"])
+        if end <= start:
+            raise ApiError(400, "bad_request", "需要 end_ms > start_ms")
+        if cap <= 0:
+            raise ApiError(400, "bad_request", "人数上限必须为正")
+        code = b.get("code") or f"S{scene['id']}-{start}"
+        try:
+            cur = self.conn.execute(
+                "INSERT INTO show_sessions(scene_id,code,start_ms,end_ms,capacity,created_ms) "
+                "VALUES(?,?,?,?,?,?)", (scene["id"], code, start, end, cap, now))
+        except sqlite3.IntegrityError:
+            raise ApiError(409, "session_code_taken", f"场次编号 {code} 已存在")
+        self.conn.commit()
+        self._recompute_eligibility(now)  # 新场次可能打开补场空间
+        return {"id": cur.lastrowid, "code": code, "scene_id": scene["id"],
+                "start_ms": start, "end_ms": end, "capacity": cap}
+
+    def list_sessions(self, scene_id=None, include_cancelled=False):
+        sql = "SELECT * FROM show_sessions"
+        cond, args = [], []
+        if scene_id is not None:
+            cond.append("scene_id=?")
+            args.append(scene_id)
+        if not include_cancelled:
+            cond.append("status='scheduled'")
+        if cond:
+            sql += " WHERE " + " AND ".join(cond)
+        sql += " ORDER BY start_ms, id"
+        out = []
+        for r in self.conn.execute(sql, args).fetchall():
+            d = dict(r)
+            d["seats_taken"] = self._active_loads().get(r["id"], 0)
+            out.append(d)
+        return out
+
+    # ---- 馆务：停演 ----
+    def cancel_session(self, sid, b=None):
+        now = self.now()
+        s = self._session(sid)
+        if s["status"] == "cancelled":
+            raise ApiError(409, "session_cancelled", f"场次 {s['code']} 已停演")
+        if s["start_ms"] <= now:
+            raise ApiError(409, "session_started",
+                           "只能停演开场时刻晚于当前毫秒的场次",
+                           session_start_ms=s["start_ms"], now_ms=now)
+        reason = (b or {}).get("reason", "馆务停演")
+        self.conn.execute(
+            "UPDATE show_sessions SET status='cancelled', cancelled_ms=? WHERE id=?",
+            (now, s["id"]))
+        # 受影响团单：撤销其在该场次上全部尚未签到的原票/改签票，纳入改签；
+        # 已签到事实继续保留；其他团的有效原票不受影响。
+        affected = [r["order_id"] for r in self.conn.execute(
+            "SELECT DISTINCT order_id FROM tickets WHERE session_id=? AND status='held'",
+            (s["id"],)).fetchall()]
+        if affected:
+            self.conn.execute(
+                "UPDATE tickets SET status='revoked', revoked_ms=?, revoked_reason=? "
+                "WHERE session_id=? AND status='held'", (now, reason, s["id"]))
+            self.conn.executemany(
+                "UPDATE group_orders SET rebooking=1, eligible=0, suggestion=NULL WHERE id=?",
+                [(oid,) for oid in affected])
+        self.conn.commit()
+        self._recompute_eligibility(now)  # 停演必须生效，即使没有补场
+        return {"cancelled_session_id": s["id"], "code": s["code"],
+                "affected_order_ids": sorted(set(affected)), "now_ms": now}
+
+    # ---- 学校：登记团单 ----
+    def create_order(self, b):
+        now = self.now()
+        headcount = int(b["headcount"])
+        if headcount <= 0:
+            raise ApiError(400, "bad_request", "人数必须为正")
+        latest_end = int(b["latest_end_ms"])
+        picks = b.get("sessions") or []
+        if not picks:
+            raise ApiError(400, "bad_request", "至少需要一个场次")
+        chosen, chain = [], []
+        prev_end = 0
+        for i, ident in enumerate(picks, start=1):
+            s = self._session(ident)
+            if s["status"] == "cancelled":
+                raise ApiError(409, "session_cancelled",
+                               f"第 {i} 站所选场次 {s['code']} 已停演")
+            if s["start_ms"] < now:
+                raise ApiError(409, "session_started",
+                               f"第 {i} 站开场 {s['start_ms']} 早于当前毫秒 {now}",
+                               now_ms=now)
+            if s["start_ms"] < prev_end:
+                raise ApiError(409, "bad_sequence",
+                               f"第 {i} 站开场不得早于前站结束 {prev_end}")
+            if i == len(picks) and s["end_ms"] > latest_end:
+                raise ApiError(409, "deadline_exceeded",
+                               "末站须在团单最晚结束时刻内结束",
+                               latest_end_ms=latest_end, end_ms=s["end_ms"])
+            chosen.append(s)
+            chain.append((i, s))
+            prev_end = s["end_ms"]
+        # 每站给整团在同一场次占座，全程都有座才办票
+        loads = self._active_loads()
+        for i, s in chain:
+            if loads.get(s["id"], 0) + headcount > s["capacity"]:
+                raise ApiError(409, "capacity_exceeded",
+                               f"第 {i} 站场次 {s['code']} 余座不足",
+                               session_code=s["code"], seats_taken=loads.get(s["id"], 0),
+                               capacity=s["capacity"], headcount=headcount)
+            loads[s["id"]] = loads.get(s["id"], 0) + headcount  # 本团试探性占座计入
+        # 新登记团单不能占掉兑现既有改签资格所需的最后一套安排
+        eligible = self.conn.execute(
+            "SELECT o.*, COALESCE((SELECT s2.end_ms FROM tickets t "
+            "  JOIN show_sessions s2 ON s2.id=t.session_id "
+            "  WHERE t.order_id=o.id AND t.status='checked_in' "
+            "  ORDER BY t.station_seq DESC LIMIT 1), 0) AS anchor_end "
+            "FROM group_orders o WHERE o.eligible=1 ORDER BY o.created_ms, o.id").fetchall()
+        if not self._joint_pass(eligible, now, loads):
+            raise ApiError(409, "blocks_rebooking_guarantee",
+                           "该团单会占掉有资格团单兑现补场所需的最后一套安排")
+        cur = self.conn.execute(
+            "INSERT INTO group_orders(name,headcount,latest_end_ms,created_ms) "
+            "VALUES(?,?,?,?)", (b.get("name"), headcount, latest_end, now))
+        oid = cur.lastrowid
+        for i, s in chain:
+            self.conn.execute(
+                "INSERT INTO order_stations(order_id,seq,scene_id,original_session_id) "
+                "VALUES(?,?,?,?)", (oid, i, s["scene_id"], s["id"]))
+            self.conn.execute(
+                "INSERT INTO tickets(order_id,station_seq,scene_id,session_id,generation,"
+                "kind,headcount,status,created_ms) VALUES(?,?,?,?,1,'original',?,'held',?)",
+                (oid, i, s["scene_id"], s["id"], headcount, now))
+        self.conn.commit()
+        return {"order_id": oid, "created_ms": now,
+                "sessions": [{"seq": i, "session_id": s["id"], "code": s["code"],
+                              "start_ms": s["start_ms"], "end_ms": s["end_ms"]}
+                             for i, s in chain]}
+
+    # ---- 老师：查询团单 ----
+    def order_detail(self, oid):
+        now = self.now()
+        self._materialize_expirations(now)
+        o = self._order(oid)
+        stations, summary = [], {"open": [], "checked_in": [], "void": []}
+        for st in self._stations(oid):
+            t = self._latest_ticket(oid, st["seq"])
+            sess = self.conn.execute("SELECT * FROM show_sessions WHERE id=?",
+                                     (t["session_id"],)).fetchone()
+            chk = self.conn.execute(
+                "SELECT * FROM checkins WHERE ticket_id=? ORDER BY id",
+                (t["id"],)).fetchall()
+            state = t["status"]
+            if state == "held" and sess["end_ms"] <= now:
+                state = "expired"  # 查询视角与惰性物化保持一致
+            item = {"seq": st["seq"], "scene_id": st["scene_id"],
+                    "ticket_id": t["id"], "generation": t["generation"], "kind": t["kind"],
+                    "session_id": sess["id"], "session_code": sess["code"],
+                    "session_status": sess["status"],
+                    "start_ms": sess["start_ms"], "end_ms": sess["end_ms"],
+                    "state": state,
+                    "receipt": ({"receipt_no": chk[0]["receipt_no"],
+                                 "checked_in_ms": chk[0]["checked_in_ms"]} if chk else None)}
+            stations.append(item)
+            if state == "held":
+                summary["open"].append(st["seq"])
+            elif state == "checked_in":
+                summary["checked_in"].append(st["seq"])
+            else:
+                summary["void"].append(st["seq"])
+        suggestion = json.loads(o["suggestion"]) if o["suggestion"] else None
+        return {"order_id": oid, "name": o["name"], "headcount": o["headcount"],
+                "created_ms": o["created_ms"], "latest_end_ms": o["latest_end_ms"],
+                "now_ms": now, "rebooking": bool(o["rebooking"]),
+                "eligible": bool(o["eligible"]), "suggested_session_ids": suggestion,
+                "tickets": summary, "stations": stations}
+
+    def list_orders(self):
+        return [self.order_detail(r["id"]) for r in self.conn.execute(
+            "SELECT id FROM group_orders ORDER BY created_ms, id").fetchall()]
+
+    # ---- 老师：签到 ----
+    def checkin(self, oid, b):
+        now = self.now()
+        o = self._order(oid)
+        if o["rebooking"]:
+            raise ApiError(409, "awaiting_rebooking",
+                           "团单待改签：原票已撤销，需先确认补场行程")
+        # 先定位下一站持票（在惰性失效之前），以便区分“尚未开场 / 已结束失效”
+        held_target, last_checked, first_void = None, None, None
+        for st in self._stations(oid):
+            t = self._latest_ticket(oid, st["seq"])
+            if t and t["status"] == "held" and held_target is None:
+                held_target = (st, t)
+            if t and t["status"] == "checked_in":
+                last_checked = (st, t)
+            if t and t["status"] in ("expired", "revoked") and first_void is None:
+                first_void = (st, t)
+
+        def receipt_response(st_row, t_row):
+            chk = self.conn.execute("SELECT * FROM checkins WHERE ticket_id=? ORDER BY id",
+                                    (t_row["id"],)).fetchall()
+            c0 = chk[0]
+            return {"order_id": oid, "station_seq": st_row["seq"], "retried": True,
+                    "receipt_no": c0["receipt_no"], "checked_in_ms": c0["checked_in_ms"],
+                    "session_id": t_row["session_id"],
+                    "session_code": self._session(t_row["session_id"])["code"]}
+
+        if held_target is None:
+            # 没有待签到票
+            if first_void is not None:
+                vst, vt = first_void
+                vsess = self.conn.execute("SELECT * FROM show_sessions WHERE id=?",
+                                          (vt["session_id"],)).fetchone()
+                if vt["status"] == "expired":
+                    raise ApiError(409, "session_closed",
+                                   "该站已结束仍未签到，余下原票失效",
+                                   end_ms=vsess["end_ms"], now_ms=now)
+                raise ApiError(409, "awaiting_rebooking",
+                               "该站场次已停演，原票撤销，团单待改签")
+            if last_checked is None:
+                raise ApiError(409, "nothing_to_check_in",
+                               "没有可签到的票（均已签到或已失效）")
+            # 全部已签到：重试取回最近一次签到回执
+            st, t = last_checked
+            if b.get("station_seq") is not None and int(b["station_seq"]) != st["seq"]:
+                raise ApiError(409, "wrong_station", "须按顺序签到下一站",
+                               next_seq=st["seq"],
+                               requested_seq=int(b["station_seq"]))
+            return receipt_response(st, t)
+
+        st, t = held_target
+        if b.get("station_seq") is not None and int(b["station_seq"]) != st["seq"]:
+            raise ApiError(409, "wrong_station",
+                           "须按顺序签到下一站", next_seq=st["seq"],
+                           requested_seq=int(b["station_seq"]))
+        sess = self.conn.execute("SELECT * FROM show_sessions WHERE id=?",
+                                 (t["session_id"],)).fetchone()
+        if sess["status"] == "cancelled":
+            raise ApiError(409, "awaiting_rebooking", "该场次已停演，团单待改签")
+        if now < sess["start_ms"]:
+            # 下一站尚未开场：若上一站已有回执，则本次为重试，取回上一张原回执
+            if last_checked is not None:
+                return receipt_response(*last_checked)
+            raise ApiError(409, "not_open_yet", "尚未到签到时段（左闭右开）",
+                           start_ms=sess["start_ms"], now_ms=now)
+        if now >= sess["end_ms"]:
+            # 下一站已经结束仍未签到：余下原票失效（惰性物化）
+            self._materialize_expirations(now)
+            raise ApiError(409, "session_closed",
+                           "该站已结束仍未签到，余下原票失效", end_ms=sess["end_ms"],
+                           now_ms=now)
+        self._materialize_expirations(now)  # 时钟只向前；当前站开放，不会误失效
+        old = self.conn.execute("SELECT * FROM checkins WHERE ticket_id=?",
+                                (t["id"],)).fetchone()
+        if old:
+            return {"order_id": oid, "station_seq": st["seq"], "retried": True,
+                    "receipt_no": old["receipt_no"], "checked_in_ms": old["checked_in_ms"],
+                    "session_id": sess["id"], "session_code": sess["code"]}
+        receipt_no = f"R-oid{oid}-seq{st['seq']}-t{t['id']}"
+        self.conn.execute(
+            "UPDATE tickets SET status='checked_in', checked_in_ms=? WHERE id=?", (now, t["id"]))
+        self.conn.execute(
+            "INSERT INTO checkins(ticket_id,order_id,station_seq,session_id,receipt_no,"
+            "checked_in_ms) VALUES(?,?,?,?,?,?)",
+            (t["id"], oid, st["seq"], sess["id"], receipt_no, now))
+        self.conn.commit()
+        return {"order_id": oid, "station_seq": st["seq"], "retried": False,
+                "receipt_no": receipt_no, "checked_in_ms": now,
+                "session_id": sess["id"], "session_code": sess["code"]}
+
+    # ---- 老师：确认补场行程 ----
+    def confirm_rebooking(self, oid, b):
+        now = self.now()
+        o = self._order(oid)
+        if not o["rebooking"]:
+            raise ApiError(409, "not_rebooking", "该团单不在待改签状态")
+        if not o["eligible"]:
+            raise ApiError(409, "not_eligible", "暂无可同时满足的完整补场，仍待协调")
+        idents = b.get("sessions")
+        if not idents:
+            raise ApiError(400, "bad_request", "需提交余下各站的具体补场编号")
+        # 仅撤销/失效的站需要补场；已签到与仍有效的持票站保留
+        stations = []
+        for st in self._stations(oid):
+            t = self._latest_ticket(oid, st["seq"])
+            if t is None or t["status"] in ("revoked", "expired"):
+                stations.append(st)
+        if len(idents) != len(stations):
+            raise ApiError(400, "bad_request",
+                           f"需要为 {len(stations)} 个未签站各选一个场次",
+                           required=len(stations), given=len(idents))
+        # 校验老师提交的具体行程：原场景、未停演、不早于当前、接在已签各站之后、顺序、最晚结束
+        # 顺序锚点：所有保留站（已签到 + 仍有效持票）的最晚结束时刻
+        anchor = self.conn.execute(
+            "SELECT COALESCE(MAX(s.end_ms),0) m FROM tickets t JOIN show_sessions s ON s.id=t.session_id "
+            "WHERE t.order_id=? AND t.status IN ('checked_in','held')", (oid,)).fetchone()["m"]
+        prev_end, chosen = anchor, []
+        for st, ident in zip(stations, idents):
+            s = self._session(ident)
+            if s["scene_id"] != st["scene_id"]:
+                raise ApiError(409, "wrong_scene",
+                               f"第 {st['seq']} 站只能改选原场景的场次",
+                               required_scene_id=st["scene_id"], got_scene_id=s["scene_id"])
+            if s["status"] == "cancelled":
+                raise ApiError(409, "session_cancelled", f"场次 {s['code']} 已停演")
+            if s["start_ms"] < now:
+                raise ApiError(409, "session_started", "补场开场不得早于当前毫秒", now_ms=now)
+            if s["start_ms"] < prev_end:
+                raise ApiError(409, "bad_sequence", "补场开场不得早于前站结束",
+                               previous_end_ms=prev_end)
+            chosen.append((st, s))
+            prev_end = s["end_ms"]
+        if chosen and chosen[-1][1]["end_ms"] > o["latest_end_ms"]:
+            raise ApiError(409, "deadline_exceeded",
+                           "整条补场须在团单原定最晚结束时刻内完成",
+                           latest_end_ms=o["latest_end_ms"])
+        # 为该团确认全程新票：自身全程有座
+        loads = self._active_loads()
+        for st, s in chosen:
+            if loads.get(s["id"], 0) + o["headcount"] > s["capacity"]:
+                raise ApiError(409, "capacity_exceeded",
+                               f"第 {st['seq']} 站场次 {s['code']} 余座不足")
+        # 只有其他有资格的团仍能同时排出各自完整补场，才予确认
+        others = self.conn.execute(
+            "SELECT o.*, COALESCE((SELECT s2.end_ms FROM tickets t "
+            "  JOIN show_sessions s2 ON s2.id=t.session_id "
+            "  WHERE t.order_id=o.id AND t.status='checked_in' "
+            "  ORDER BY t.station_seq DESC LIMIT 1), 0) AS anchor_end "
+            "FROM group_orders o WHERE o.eligible=1 AND o.id!=? "
+            "ORDER BY o.created_ms, o.id", (oid,)).fetchall()
+        trial = dict(loads)
+        for st, s in chosen:
+            trial[s["id"]] = trial.get(s["id"], 0) + o["headcount"]
+        if not self._joint_pass(others, now, trial):
+            raise ApiError(409, "blocks_other_rebooking",
+                           "确认该行程会挤掉其他有资格团单唯一的补场安排，已拒绝并保留原状态")
+        # 通过：出票（旧 revoked 票保留作历史），团单离开待改签
+        gen = self.conn.execute("SELECT COALESCE(MAX(generation),0)+1 g FROM tickets "
+                                "WHERE order_id=?", (oid,)).fetchone()["g"]
+        for st, s in chosen:
+            self.conn.execute(
+                "INSERT INTO tickets(order_id,station_seq,scene_id,session_id,generation,"
+                "kind,headcount,status,created_ms) VALUES(?,?,?,?,?,'replacement',?,'held',?)",
+                (oid, st["seq"], s["scene_id"], s["id"], gen, o["headcount"], now))
+        self.conn.execute(
+            "UPDATE group_orders SET rebooking=0, eligible=0, suggestion=NULL WHERE id=?",
+            (oid,))
+        self.conn.commit()
+        # 刷新其余有资格团的建议（资格不变，只是其可行安排集合可能变化）
+        self._recompute_eligibility(now)
+        return {"order_id": oid, "confirmed": True, "generation": gen,
+                "tickets": [{"seq": st["seq"], "session_id": s["id"], "code": s["code"],
+                             "start_ms": s["start_ms"], "end_ms": s["end_ms"]}
+                            for st, s in chosen]}
+
     # ---- 查询 ----
     def zone_status(self, zone_id):
         now = self.now()
@@ -826,7 +1441,8 @@ def make_handler(app):
                         "DELETE FROM issued_actions; DELETE FROM scene_actions; "
                         "DELETE FROM scenes; DELETE FROM booth_zones; DELETE FROM booths; "
                         "DELETE FROM lights; DELETE FROM zones; DELETE FROM takeover; "
-                        "DELETE FROM meta;")
+                        "DELETE FROM checkins; DELETE FROM tickets; DELETE FROM order_stations; "
+                        "DELETE FROM group_orders; DELETE FROM show_sessions; DELETE FROM meta;")
                     app._set_meta("now", 0)
                     return {"reset": True}
                 if method == "POST" and seg == ["zones"]:
@@ -860,14 +1476,43 @@ def make_handler(app):
                     return app.list_actions(
                         zone_id=int(query["zone_id"]) if "zone_id" in query else None,
                         flagged=query.get("flagged"))
+                # ---- 停演改签 ----
+                if method == "POST" and seg == ["sessions"]:
+                    return app.create_session(body)
+                if method == "GET" and seg == ["sessions"]:
+                    return app.list_sessions(
+                        scene_id=int(query["scene_id"]) if "scene_id" in query else None,
+                        include_cancelled=query.get("include_cancelled") in ("1", "true"))
+                if method == "POST" and len(seg) == 3 and seg[0] == "sessions" \
+                        and seg[2] == "cancel":
+                    return app.cancel_session(seg[1], body)
+                if method == "POST" and seg == ["orders"]:
+                    return app.create_order(body)
+                if method == "GET" and seg == ["orders"]:
+                    return app.list_orders()
+                if method == "GET" and len(seg) == 2 and seg[0] == "orders":
+                    return app.order_detail(int(seg[1]))
+                if method == "POST" and len(seg) == 3 and seg[0] == "orders" \
+                        and seg[2] == "checkin":
+                    return app.checkin(int(seg[1]), body)
+                if method == "POST" and len(seg) == 3 and seg[0] == "orders" \
+                        and seg[2] == "rebook":
+                    return app.confirm_rebooking(int(seg[1]), body)
                 if method == "GET" and seg == ["clock"]:
                     return {"now_ms": app.now()}
                 if method == "POST" and seg == ["clock"]:
                     now = app.now()
                     if "set_ms" in body:
-                        now = int(body["set_ms"])
+                        target = int(body["set_ms"])
+                        if target < now:
+                            raise ApiError(409, "clock_backward",
+                                           "模拟时钟只向前运营，不能回拨",
+                                           now_ms=now, requested_ms=target)
+                        now = target
                     now += int(body.get("advance_ms", 0))
                     app._set_meta("now", now)
+                    # 时钟前进可能使未签到票失效，并改变补场可行性与排队次序
+                    app._recompute_eligibility(now)
                     return {"now_ms": now}
             raise ApiError(404, "not_found", f"未知路由 {method} /{'/'.join(seg)}")
 
@@ -894,7 +1539,11 @@ def make_handler(app):
 
 
 def create_server(port, db_path="museum.db"):
-    return HTTPServer(("127.0.0.1", port), make_handler(App(db_path)))
+    # ThreadingHTTPServer 接受并发连接；App.lock 与 SQLite 串行化所有写操作，
+    # 任意并发请求的最终状态都等价于某个完整办理顺序。
+    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(App(db_path)))
+    srv.daemon_threads = True
+    return srv
 
 
 if __name__ == "__main__":

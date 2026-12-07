@@ -6,7 +6,8 @@ Python + SQLite + 纯标准库 HTTP 后端，用**数据模拟**多块小展台�
 
 ```bash
 python3 server.py --port 8000 --db museum.db   # 启动后端
-python3 demo.py                                # 运行完整示例（自检 60 项）
+python3 demo.py                                # 灯控完整示例（自检 60 项）
+python3 demo_booking.py                        # 停演改签完整示例（自检 113 项，含重启持久化）
 ```
 
 ## 模型与需求对应
@@ -53,3 +54,78 @@ python3 demo.py                                # 运行完整示例（自检 60 
 - **阶段2**：接管冻结 SA2 并取消未生效旧计划；普通触发被拒；灭灯回执未确认前新点亮等待；结束后从首段未播放处 resume，已确认段不能重演。
 - **阶段3**：SB4 灭灯回执超区间未到 → 区域 B 待核禁点亮；区域 A 照常独立前进；现场确认后区域 B 恢复。
 - **阶段4**：迟到的灭灯回执显示实际亮了 4610ms > 4000ms，仍记录并单独标记；新点亮被禁止直到窗口消解出足够安全时间（等待 5900ms）。
+
+---
+
+# 停演改签（演示场次 / 团单 / 签到）
+
+馆务为已有灯光场景登记多个**演示场次**；学校按**团单**整团占座、逐站签到；场次停演后受影响团单进入**改签**，系统按联合可行性发放资格并保护兑现安排。**参观登记不触发任何灯控。** 时间仍为整数毫秒，虚拟时钟只向前（回拨返回 409 `clock_backward`）。
+
+## 数据模型
+
+| 表 | 含义 |
+|---|---|
+| `show_sessions` | 挂在 `scenes` 下的演示场次：独立编号 `code`、起止毫秒（左闭右开）、人数上限、`scheduled/cancelled` |
+| `group_orders` | 团单：人数、最晚结束时刻、首次登记时刻（排队次序）、`rebooking/eligible`、建议补场 |
+| `order_stations` | 团单依次参观的站；站与原场景绑定，改签只能在原场景内换场次 |
+| `tickets` | 每站一张票（整团同场次占座）：`held/checked_in/revoked/expired`，`generation` 区分原票与改签票 |
+| `checkins` | 签到事实与回执编号；停演、改签均不删除，重试取回同一张回执 |
+
+## 关键规则与实现对应
+
+| 需求 | 实现 |
+|---|---|
+| 一场景多场次，独立编号/起止毫秒/人数上限 | `POST /sessions`（`code` 缺省自动生成，重复返回 `session_code_taken`） |
+| 团单：人数、依次场次、最晚结束；所选场未停演、开场不早于当前、站间顺序、末站不超最晚时刻 | `POST /orders` 逐站校验 `session_cancelled/session_started/bad_sequence/deadline_exceeded` |
+| 每站整团同场占座，全程都有座才办票 | 先全链容量校验，任一站不足整单 409 `capacity_exceeded`，不产生半票 |
+| 左闭右开时段内顺序签到，重试取回原回执 | `POST /orders/{id}/checkin`：`[start_ms,end_ms)`；同站重复签到幂等返回同一 `receipt_no` |
+| 下一站结束仍未签到，余下原票失效 | 惰性物化 `_materialize_expirations`（时钟前进/查询/签到时），票置 `expired` |
+| 查询区分可签到/已签到/失效 | `GET /orders/{id}` 的 `tickets.open/checked_in/void` 与每站 `state`、回执 |
+| 只能停演开场晚于当前毫秒的场次，且必须生效 | `POST /sessions/{code}/cancel`，已开场 409 `session_started`；无补场也置 `cancelled` |
+| 撤销受影响团未签票并纳入改签；他团有效票与全部签到事实保留 | 仅撤销该场次上 `held` 票；`checked_in` 与其他团不动 |
+| 改签只在原场景内换未停演场次，接在已签/有效站之后，不早于当前，不超原定最晚时刻 | `confirm_rebooking` 逐站校验 `wrong_scene/bad_sequence/deadline_exceeded` |
+| 资格排队：变动前有资格者优先，其余按首次登记先后；能同时为大家排满才给资格 | `_recompute_eligibility` 两层 + `_joint_schedule` 回溯排程 |
+| 取得资格=有行程可选；确认时其他有资格团仍能同时排满才出票 | 确认前 `_joint_pass` 联合校验，失败 409 `blocks_other_rebooking` 并保留原状态 |
+| 新团单不得占掉兑现资格所需的最后一套安排 | `POST /orders` 用含本团试探占座的负载做联合校验，失败 409 `blocks_rebooking_guarantee` |
+| 停演/确认/时钟相遇等价于某个完整办理顺序；重启后可继续使用 | 全局 `RLock` + SQLite 原子化每个请求；状态全部持久化，启动时重算资格 |
+
+联合排程 `_joint_schedule` 按团单顺序做深度优先回溯：每个团枚举其所有满足顺序/时刻/容量的完整补场链，前团试探占座计入后团约束；只有所有团同时排满才返回方案，并据此写入每团 `suggested_session_ids`。
+
+## 停演改签 API
+
+| 方法/路径 | 说明 |
+|---|---|
+| `POST /sessions` `{scene,code?,start_ms,end_ms,capacity}` | 为场景登记演示场次；登记后自动重算改签资格 |
+| `GET /sessions?scene_id=&include_cancelled=` | 列场次（含当前占座 `seats_taken`） |
+| `POST /sessions/{code}/cancel` `{reason?}` | 停演未开场场次，撤销受影响团未签票并重算资格 |
+| `POST /orders` `{name?,headcount,latest_end_ms,sessions:[code...]}` | 登记团单办票（`sessions` 可用编号或 id） |
+| `GET /orders` / `GET /orders/{id}` | 团单列表 / 详情（票分类、每站状态与回执、资格与建议补场） |
+| `POST /orders/{id}/checkin` `{station_seq?}` | 为下一站签到；重试幂等取回原回执 |
+| `POST /orders/{id}/rebook` `{sessions:[code...]}` | 有资格老师确认余下各站具体补场编号 |
+
+## 示例（demo_booking.py，自检 113 项）
+
+- **阶段1-2**：办票全链校验；左闭右开签到、顺序签到、重试同回执；下一站结束未签到则余票失效，查询区分 `open/checked_in/void`。
+- **阶段3-4**：停演约束与票撤销、他团及签到事实保留；资格按“变动前优先 + 首次登记次序”排队，联合排满才给资格。
+- **阶段5（核心）**：老师所选行程**单独完全有座**，却会占掉另一团**唯一**可行补场 → 409 `blocks_other_rebooking` 且原状态不变；换成系统联合排程给的选法即可确认，之后按同一团单签到。
+- **阶段6**：新团单若会占掉兑现资格所需的最后一套安排 → 409 `blocks_rebooking_guarantee`；资格兑现后保护解除。
+- **阶段7**：关闭并重启同一数据库后，团单、改签资格、建议补场与历史回执全部继续可用。
+
+### 手工复跑（curl 风格）
+
+```bash
+python3 server.py --port 8000 --db museum.db
+# 1) 登记场景（沿用灯控接口）与两个场次
+curl -s localhost:8000/sessions -d '{"scene":1,"code":"A1","start_ms":100,"end_ms":200,"capacity":10"}'
+# 2) 团单办票（两站、最晚结束 1000）
+curl -s localhost:8000/orders -d '{"headcount":8,"latest_end_ms":1000,"sessions":["A1","A2"]}'
+# 3) 时钟进入签到时段后签到，重复调用取回同一回执
+curl -s -X POST localhost:8000/clock -d '{"set_ms":150}'
+curl -s localhost:8000/orders/1/checkin
+curl -s localhost:8000/orders/1/checkin
+# 4) 停演未开场的第二站，团单进入待改签
+curl -s -X POST localhost:8000/sessions/A2/cancel
+curl -s localhost:8000/orders/1      # 查看 rebooking/eligible/suggested_session_ids
+# 5) 老师按建议或自选补场确认（联合校验不通过会 409 且保留原状态）
+curl -s localhost:8000/orders/1/rebook -d '{"sessions":["A3"]}'
+```
